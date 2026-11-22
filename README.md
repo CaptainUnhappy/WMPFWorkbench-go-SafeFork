@@ -7,11 +7,11 @@
 <p>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square" alt="platform">
   <img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=flat-square&logo=go" alt="go">
-  <img src="https://img.shields.io/badge/MCP-16%20tools-7C3AED?style=flat-square" alt="mcp">
+  <img src="https://img.shields.io/badge/MCP-18%20tools-7C3AED?style=flat-square" alt="mcp">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
-</p>
+  </p>
 
-**扫码登录 · 小程序搜索 · 独立启动 · 运行时调试 · 代码还原 · Agent 接入**
+  **扫码登录 · 小程序搜索 · 独立启动 · 运行时调试 · 代码还原 · 包导出 · Agent 接入**      
 
 > 非官方个人学习与研究作品，与腾讯、微信、应用宝无任何关联。
 
@@ -27,9 +27,9 @@
 
 <div align="center">
 
-| 扫码登录 | 检索 | 独立启动 | 运行时调试 | 代码还原 | Agent 接入 |
-|:---:|:---:|:---:|:---:|:---:|:---:|
-| 微信扫码<br>账号仅存本机 | 在线 + 本地<br>离线可查 | 自带宿主<br>脱离微信 | 页面/请求/异常<br>可求值 | 加密包离线<br>还原工程 | 16 个工具<br>MCP 开放 |
+| 扫码登录 | 检索 | 独立启动 | 运行时调试 | 代码还原 | 包导出 | Agent 接入 |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| 微信扫码<br>账号仅存本机 | 在线 + 本地<br>离线可查 | 自带宿主<br>脱离微信 | 页面/请求/异常<br>可求值 | 加密包离线<br>还原工程 | 任意小程序<br>在线下载 | 18 个工具<br>MCP 开放 |
 
 </div>
 
@@ -46,6 +46,8 @@
 > 因此：**只有应用宝收录的小程序才能被搜索到并独立启动**。仅存在于微信本地缓存、未被应用宝收录的小程序，会在启动前以 `服务端详情中没有请求的小程序` 被拒绝——即使本机已有它的 `wxapkg` 包也一样。
 >
 > 这不是 bug，而是协议机制决定的：`f27` 启动信封由应用宝服务端签发，本项目无法自行构造。
+>
+> **包导出（`export_mini_program`）同样走应用宝远端，因此也要求该小程序在应用宝渠道可查**；但它不需要启动信封，所以不受"能否独立启动/调试"影响——启动失败的小程序只要远端有包仍可导出。
 
 </div>
 
@@ -173,7 +175,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 2. 在「扫码与账号」生成二维码，用微信扫码并在手机确认；账号保存到本机，每 5 分钟自动检查并按需更新票据。
 3. 在「MCP 工具」查看工具列表、参数与启用条件；可搜索、分组、逐项或批量开关。禁用会同时约束发现与调用。
 4. 在「搜索与打开」**搜索应用宝收录的小程序**并选中结果独立打开；概览显示启动 / 登录 / 调试状态。可勾选「后台隐藏小程序窗口」，隐藏后仍可通过 CDP 调试。一次支持一个会话，默认最长 30 分钟。
-5. 在概览复制 HTTP 或 stdio 配置给 Agent。推荐 HTTP，与 GUI 共用运行会话；stdio 会创建独立进程，共享账号与开关但会话独立。
+5. 同一页面的「导出小程序包」区域可**导出任意小程序的完整 wxapkg**（输入 appid 或选中搜索结果，设置导出目录，可选版本类型 / 解包 / 美化）。导出为后台任务，界面显示真实的分包/文件进度；无需先成功启动该小程序。
+6. 在概览复制 HTTP 或 stdio 配置给 Agent。推荐 HTTP，与 GUI 共用运行会话；stdio 会创建独立进程，共享账号与开关但会话独立。
 
 > 端口：调试桥 `9421` / `62000`，MCP `18767`，登录服务 `18766`。端口占用时先停止服务并在概览更换后重启。
 >
@@ -181,7 +184,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 
 ---
 
-## MCP 工具（16 个）
+## MCP 工具（18 个）
 
 | 分组 | 工具 |
 |:---|:---|
@@ -190,8 +193,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 | 运行时 | `launch` · `close_runtime` · `runtime_status` |
 | 调试 | `cdp_connect` · `cdp_evaluate` · `cdp_send` · `cdp_events` · `cdp_local_targets` · `cdp_scripts` |
 | 源码 | `decrypt_wxapkg` · `extract_api_surface` |
+| 包导出 | `export_mini_program` · `export_status` |
+| 网络 | `netlog` |
 
-完整参数说明见 [MCP 工具说明](docs/MCP工具说明.md)。源码有两条路：`decrypt_wxapkg` 离线还原工程目录；或经 `cdp_events` 取 `scriptId` 后用 `cdp_scripts` 分页读取运行时明文。`Page.getFrameTree` 因当前引擎已确认的崩溃问题明确禁用。
+完整参数说明见 [MCP 工具说明](docs/MCP工具说明.md)。源码有两条路：`decrypt_wxapkg` 离线还原本机已有的 `wxapkg`；或经 `cdp_events` 取 `scriptId` 后用 `cdp_scripts` 分页读取运行时明文。`Page.getFrameTree` 因当前引擎已确认的崩溃问题明确禁用。
+
+**任意小程序包导出**：`export_mini_program` 通过本地授权会话从应用宝远程下载完整 `wxapkg`（按 `appid` 或 `username`，可选正式/体验/开发/预览版，可连带解包还原工程）。任务是**异步**的：提交立即返回 `task_id`，用 `export_status` 轮询进度与结果；进度为真实数据（来自 sidecar 事件流的分包/文件计数，而非估算）。该能力依赖 `wxapkg-dump` sidecar（见 [REFERENCES.md](docs/REFERENCES.md)），并与"能否独立启动"无关——未在应用宝上架或启动失败的小程序，只要远端有包仍可导出。
 
 ---
 

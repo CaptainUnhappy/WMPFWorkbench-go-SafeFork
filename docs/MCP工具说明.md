@@ -1,6 +1,6 @@
 # MCP 工具与迁移
 
-原来的 29 项包含过细的索引/NetLog 操作、重复的状态入口，以及只返回固定文档的工具。当前公开 16 项，按明确参数区分同一任务的来源或动作；固定说明由 MCP resources 提供。2026-11-13 新增 `cdp_events`，移除含已失效 runtime 分支的 `source_export`（其 `source=local` 分支原本可导出本地明文材料与 `report.json`；现由 `get_app_detail` / `index(action="packages")` 提供信息，不再落盘）。`decrypt_wxapkg` 提供本地离线解密能力（原先认为 V1MMWX 静态不可解，实测可用，见下文）。
+原来的 29 项包含过细的索引/NetLog 操作、重复的状态入口，以及只返回固定文档的工具。当前公开 18 项，按明确参数区分同一任务的来源或动作；固定说明由 MCP resources 提供。2026-11-13 新增 `cdp_events`，移除含已失效 runtime 分支的 `source_export`（其 `source=local` 分支原本可导出本地明文材料与 `report.json`；现由 `get_app_detail` / `index(action="packages")` 提供信息，不再落盘）。`decrypt_wxapkg` 提供本地离线解密能力（原先认为 V1MMWX 静态不可解，实测可用，见下文）。2026-11-22 新增 `export_mini_program` / `export_status`：从应用宝远端**在线下载任意小程序完整 wxapkg**（与离线 `decrypt_wxapkg` 互补）。
 
 | 当前工具 | 职责 | 原入口迁移 |
 |---|---|---|
@@ -20,6 +20,8 @@
 | `extract_api_surface` | 指定小程序的静态接口候选 | 保留，与 NetLog 运行期证据区分 |
 | `netlog` | `action=discover/analyze`，分析同时返回摘要与接口 | `netlog_find_existing`、`netlog_summarize`、`netlog_api_surface` |
 | `decrypt_wxapkg` | 离线解密本机 V1MMWX 包并还原工程目录（新增） | 原无对应能力 |
+| `export_mini_program` | 提交在线导出任务（appid/username），立即返回 `task_id` | 新增；与离线 `decrypt_wxapkg` 互补 |
+| `export_status` | `action=status/list/cancel`，查询导出任务进度与结果 | 新增 |
 
 `decrypt_wxapkg` 是**异步任务**：`action=start` 建任务后立即返回 `task_id`（实测 0.05s），CLI 在后台线程执行，因此不占用 MCP 会话；随后用 `action=status`（省略 `task_id` 取最近任务）轮询进度，`action=list` 看最近任务，`action=cancel` 终止。状态同时写内存和 `data/desktop/decrypt/<task_id>/status.json`，stdio 多进程与 HTTP 单进程都能按 `task_id` 查询。
 
@@ -28,6 +30,8 @@
 进度与 ETA 分两级：`phase`/`done_packages`/`current_file`/`current_file_bytes` 是 confirmed（来自 fork 输出的 `PROGRESS` 结构化事件，含文件级美化进度）；`eta_seconds` 只在有足够样本时给 `candidate` 级估算并附 `eta_basis`，样本不足、进入还原阶段或正在美化超大文件时返回 `null` 并说明原因。
 
 `out_dir` 可传绝对路径，不同 Agent 各传自己的目录即可隔离；默认 `out/wxapkg/<appid>/<version>`。`pretty` 默认关闭，超过 2MB 的脚本会自动跳过（实测该工具美化 6MB 级 JS 会卡住）。仅限分析本人所有或已获授权的包。
+
+`export_mini_program` / `export_status` 是**在线导出**：通过 `wxapkg-dump` sidecar 用本地授权会话从应用宝远端按 `appid`（或 `username`）下载完整 `wxapkg`，可选 `version_type`（0 正式/1 体验/2 开发/999 预览）、`version`、`all_packages`、`unpack`、`beautify`。它同样是异步任务：提交立即返回 `task_id`，用 `export_status` 轮询。进度是**真实数据**（sidecar 事件流里的 `downloading package n/m`、`reconstructing i/t` 计数），不是估算；`done` 时 `result` 含 `out_dir`/`unpacked_dir`/`packages`。它与 `decrypt_wxapkg` 的区别：后者解本机已有的包，前者从远端拉新包。仅限导出本人所有或已获授权的包。
 
 共 4 个资源：三份协议说明 `wmpf://reference/sdk`、`wmpf://reference/relay`、`wmpf://reference/netlog`（对应原 `sdk_abi_notes`、`xweb_relay_contract`、`netlog_trigger_spec`），以及 `wmpf://status`（运行时进程与配置诊断）。当前能力状态以本文件与 README 为准。
 
