@@ -400,8 +400,16 @@ func (b *Backend) StopLogin() any {
 }
 
 func (b *Backend) RefreshAccount() (any, error) {
-	// The authorization sidecar refreshes its own session; checking the
-	// account simply reads its live public status (no legacy token involved).
+	// The GUI refreshes the account every few seconds, including on a fresh
+	// install where the sidecar has never been started. Ensure it is up before
+	// reading status, otherwise the first refresh logs a connection-refused
+	// error even though the bundled binary is present and usable.
+	if b.svc.Dump != nil {
+		if err := b.svc.Dump.Ensure(b.ctx); err != nil {
+			b.logErr("账号检查", err, "授权服务启动失败")
+			return nil, err
+		}
+	}
 	st, err := b.svc.Dump.Status(b.ctx)
 	if err != nil {
 		b.logErr("账号检查", err, "请确认授权服务可用")

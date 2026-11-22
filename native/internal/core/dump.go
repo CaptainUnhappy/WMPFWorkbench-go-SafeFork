@@ -186,6 +186,14 @@ func (s *Service) dumpAccountForStatus(ctx context.Context) (any, error) {
 		return map[string]any{"accounts": []any{}, "selected_account": config.String(values, "selected_account"),
 			"login_service": map[string]any{"running": false, "healthy": false, "error": "导出服务未初始化"}}, nil
 	}
+	// This is the path the GUI polls every few seconds. On a fresh install the
+	// bundled sidecar has not been started yet; bring it up before reading status
+	// so polling never surfaces a connection-refused error to the user.
+	if err := s.Dump.Ensure(ctx); err != nil {
+		values, _ := s.Config.Read()
+		return map[string]any{"accounts": []any{}, "selected_account": config.String(values, "selected_account"),
+			"login_service": map[string]any{"running": false, "healthy": false, "error": "授权服务启动失败: " + err.Error()}}, nil
+	}
 	st, err := s.Dump.Status(ctx)
 	if err != nil { return nil, err }
 	s.mu.Lock()
