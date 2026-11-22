@@ -59,4 +59,7 @@ func Apply(paths map[string]string) {
 	if v := paths["wxapkg-offline.exe"]; v != "" {
 		os.Setenv("WMPF_WXAPKG_TOOL", v)
 	}
+	if v := paths["wxapkg-dump.exe"]; v != "" {
+		os.Setenv("WXAPKG_DUMP_EXE", v)
+	}
 }

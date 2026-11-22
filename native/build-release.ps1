@@ -3,7 +3,10 @@
 # package is two exes: the desktop GUI and the MCP server.
 param(
     [switch]$WithRuntime,
-    [string]$Out = 'dist'
+    [string]$Out = 'dist',
+    # Path to the wxapkg-dump sidecar binary to bundle. When omitted it is looked
+    # up next to the repo, because the login/export features cannot work without it.
+    [string]$WxapkgDumpExe = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +36,27 @@ if (-not (Test-Path (Join-Path $build 'wxapkg-offline.exe'))) {
 Copy-Item (Join-Path $build 'wmpf-observer.exe') $bundleBin -Force
 Copy-Item (Join-Path $root 'hostcpp\wmpfhost_integrated.exe') $bundleBin -Force
 Copy-Item (Join-Path $build 'wxapkg-offline.exe') $bundleBin -Force
+
+# The wxapkg-dump sidecar is a Rust binary built from a sibling checkout; it
+# powers QR login and package export, so shipping without it is a broken build.
+if (-not $WxapkgDumpExe) {
+    $parent = Split-Path -Parent $root          # repo's parent
+    $grand = Split-Path -Parent $parent         # workspace root (sibling checkouts live here)
+    foreach ($candidate in @(
+        (Join-Path $parent 'wxapkg-dump-bin\wxapkg-dump.exe'),
+        (Join-Path $parent 'wxapkg-dump\target\release\wxapkg-dump.exe'),
+        (Join-Path $grand 'wxapkg-dump-bin\wxapkg-dump.exe'),
+        (Join-Path $grand 'wxapkg-dump\target\release\wxapkg-dump.exe'),
+        (Join-Path $root 'vendor\wxapkg-dump\wxapkg-dump.exe')
+    )) {
+        if (Test-Path -LiteralPath $candidate) { $WxapkgDumpExe = $candidate; break }
+    }
+}
+if (-not $WxapkgDumpExe -or -not (Test-Path -LiteralPath $WxapkgDumpExe)) {
+    throw 'wxapkg-dump.exe not found. Build it (cargo build --release -p wxapkg-cli) and pass -WxapkgDumpExe <path>; login/export require it.'
+}
+Copy-Item -LiteralPath $WxapkgDumpExe (Join-Path $bundleBin 'wxapkg-dump.exe') -Force
+Write-Output ("bundled wxapkg-dump.exe: {0}" -f $WxapkgDumpExe)
 
 # 2. Icon from the original project (no custom artwork).
 $rsrc = (Get-Command rsrc -ErrorAction SilentlyContinue).Source

@@ -20,5 +20,5 @@
 
 - 登录服务源码来自原始项目 `services/login`（`yyb_go` 模块），已复制到 `native/services/login` 并在同进程内运行，不再分发独立 exe。
 - 私有调试桥的 wire format 由 `native/internal/bridge/codec.go` 用 Go 标准库独立实现。
-- `wxapkg-dump` 以独立进程（`wxapkg-dump.exe serve`，默认 `127.0.0.1:8788`）运行，宿主通过其 HTTP API（`native/internal/dumpclient`）驱动登录、账号与包导出；其账号/凭据只落在 sidecar 自己的数据目录，不进入本项目配置。
+- `wxapkg-dump` 以独立进程（`wxapkg-dump.exe serve`，默认 `127.0.0.1:8788`）运行，宿主通过其 HTTP API（`native/internal/dumpclient`）驱动登录、账号与包导出；其账号/凭据只落在 sidecar 自己的数据目录，不进入本项目配置。该二进制**随精简包分发**：构建时嵌入主程序（`native/internal/bundle/bin`），首次运行解压到 `data/bin/wxapkg-dump.exe`，路径由 `WXAPKG_DUMP_EXE` 环境变量传递，不再依赖任何本机绝对路径。
 - 微信运行时（WeChatAppEx、flue.dll 等）不随包分发，由用户本机提供，实际来源为应用宝 PC 的 `WmpfRuntime\5.10.7300.414\` 目录。

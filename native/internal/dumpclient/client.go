@@ -40,7 +40,10 @@ const (
 	loginCheck    = "/api/ilink/login/check"
 	downloadPath  = "/api/ilink/download"
 	recentPath    = "/api/ilink/recent"
-	defaultExeDir = `E:\wxxcx\wxapkg-dump-bin\wxapkg-dump.exe`
+	// exeName is the sidecar binary. It ships inside the release bundle
+	// (native/internal/bundle/bin) and is extracted next to the app at runtime,
+	// so its location is resolved relative to the executable, never hardcoded.
+	exeName = "wxapkg-dump.exe"
 )
 
 // Options configures the sidecar connection and process.
@@ -55,10 +58,11 @@ type Options struct {
 
 // Client talks to one wxapkg-dump sidecar.
 type Client struct {
-	opts Options
-	http *http.Client
-	mu   sync.Mutex
-	cmd  *exec.Cmd
+	opts     Options
+	http     *http.Client
+	mu       sync.Mutex
+	cmd      *exec.Cmd
+	searched []string // locations already checked when the binary was missing
 }
 
 // Envelope is the common response shape of wxapkg-dump's HTTP API.
@@ -144,10 +148,43 @@ type DownloadResult struct {
 func New(o Options) *Client {
 	if o.BaseURL == "" { o.BaseURL = defaultBase }
 	o.BaseURL = strings.TrimRight(o.BaseURL, "/")
+	c := &Client{opts: o, http: &http.Client{Timeout: 15 * time.Second}}
 	if o.ExePath == "" {
-		if v := os.Getenv("WXAPKG_DUMP_EXE"); v != "" { o.ExePath = v } else { o.ExePath = defaultExeDir }
+		c.opts.ExePath, c.searched = resolveExe()
 	}
-	return &Client{opts: o, http: &http.Client{Timeout: 15 * time.Second}}
+	return c
+}
+
+// resolveExe locates the sidecar binary without any hardcoded absolute path.
+// Order: WXAPKG_DUMP_EXE (set by bundle.Apply for the extracted copy), then a
+// few conventional locations relative to the running executable and CWD.
+// Returns the first existing candidate, or exeName with the list of places that
+// were checked so Ensure can explain how to fix it.
+func resolveExe() (string, []string) {
+	if v := strings.TrimSpace(os.Getenv("WXAPKG_DUMP_EXE")); v != "" {
+		return v, nil
+	}
+	var candidates []string
+	if self, err := os.Executable(); err == nil {
+		dir := filepath.Dir(self)
+		candidates = append(candidates,
+			filepath.Join(dir, exeName),
+			filepath.Join(dir, "bin", exeName),
+			filepath.Join(dir, "data", "bin", exeName),
+		)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(wd, exeName),
+			filepath.Join(wd, "bin", exeName),
+		)
+	}
+	for _, candidate := range candidates {
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return candidate, nil
+		}
+	}
+	return exeName, candidates
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -181,8 +218,18 @@ func (c *Client) Reachable(ctx context.Context) bool {
 func (c *Client) Ensure(ctx context.Context) error {
 	if c.Reachable(ctx) { return nil }
 	if !c.opts.AutoStart { return errors.New("wxapkg-dump server 未运行") }
+	// Re-resolve once in case the bundle extracted the helper after New().
 	if _, err := os.Stat(c.opts.ExePath); err != nil {
-		return fmt.Errorf("wxapkg-dump 不存在: %s", c.opts.ExePath)
+		if resolved, searched := resolveExe(); resolved != c.opts.ExePath {
+			c.opts.ExePath, c.searched = resolved, searched
+		}
+	}
+	if _, err := os.Stat(c.opts.ExePath); err != nil {
+		hint := "请确认程序目录下存在 " + exeName + "，或设置环境变量 WXAPKG_DUMP_EXE 指向该文件"
+		if len(c.searched) > 0 {
+			return fmt.Errorf("未找到 %s（已查找：%s）；%s", exeName, strings.Join(c.searched, "、"), hint)
+		}
+		return fmt.Errorf("未找到 %s（当前路径：%s）；%s", exeName, c.opts.ExePath, hint)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
