@@ -15,7 +15,12 @@
 //            then write wmpf-phone-result-<sid>.txt / wmpf-phone-result.txt.
 //
 // RVAs are for the pinned runtime (flue.dll 5.10.7300.414, client 0x03070006).
-
+//
+// The whole body is wrapped in an IIFE: the observer concatenates several agent
+// sources into one script (see native/worker/main.cpp), and native_appid_hook.js
+// already declares top-level `const installed`, so a bare top-level `const`
+// here would be a redeclaration SyntaxError that aborts the whole script.
+(function () {
 const RVA_SHOW_MODAL = 0x76028d0;
 const RVA_PHONE_VTABLE = 0xa9dee80;
 const RVA_PHONE_DTOR = 0x2bdf600;
@@ -36,8 +41,26 @@ const HANDLED_OFFSET = 0x660;
 function emit(event, data) { send(Object.assign({event: event, pid: Process.id}, data || {})); }
 function attempt(fn) { try { return fn(); } catch (_) { return null; } }
 
+// The Go controller writes the flag/action files under os.TempDir(); the
+// observer passes that same directory down as launchConfig.tempDir. Reading it
+// from launchConfig is deliberate: Process.environment is undefined in these
+// spawned/attached processes, so an env-based lookup silently falls back to
+// C:\Windows\Temp and makes the switch look permanently "on" (a missing flag
+// reads as enabled). The resolved directory and source are reported in
+// phone_hook.ready for diagnosis.
 let tempDir = 'C:\\Windows\\Temp\\';
-try { tempDir = (Process.environment.WMPF_TEMP_DIR || tempDir).trim(); } catch (_) {}
+let tempDirSource = 'fallback';
+try {
+    if (typeof launchConfig === 'object' && launchConfig && launchConfig.tempDir) {
+        tempDir = String(launchConfig.tempDir).trim();
+        tempDirSource = 'launchConfig.tempDir';
+    } else {
+        const fromEnv = (Process.environment.WMPF_TEMP_DIR || '').trim();
+        if (fromEnv) { tempDir = fromEnv; tempDirSource = 'WMPF_TEMP_DIR'; }
+    }
+} catch (e) {
+    tempDirSource = 'error:' + String(e);
+}
 if (tempDir && !/[\\/]$/.test(tempDir)) tempDir += '\\';
 
 let sessionID = '';
@@ -50,11 +73,10 @@ try {
 function readFileText(path) {
     try {
         const f = new File(path, 'r');
-        const bytes = new Uint8Array(f.readAll());
+        // Frida 17 removed File.readAll(); readText() returns the whole file.
+        const text = f.readText();
         f.close();
-        let out = '';
-        for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
-        return out.trim();
+        return String(text).trim();
     } catch (_) {
         return '';
     }
@@ -113,6 +135,7 @@ let uiTid = 0;
 let staticClass = null;
 let emptyTitle = null;
 let lastActionToken = '';
+let lastActionSeen = '';
 let pendingResultToken = '';
 
 const wndProc = new NativeCallback(function (hwnd, msg, wparam, lparam) {
@@ -259,6 +282,10 @@ function poll() {
     if (autoEnabled() !== autoOn) applyAuto(!autoOn);
     let line = readAction();
     if (!line || line === lastActionToken) return;
+    if (line !== lastActionSeen) {
+        lastActionSeen = line;
+        emit('phone_manual.action_seen', {raw: line});
+    }
     const nl = line.indexOf('\n');
     if (nl >= 0) line = line.substring(0, nl).trim();
     const parts = line.split('@');
@@ -277,7 +304,9 @@ function install(m) {
     installed.add(key);
     try {
         installHooks(m);
-        emit('phone_hook.installed', {base: key, auto: autoOn, session: sessionID});
+        emit('phone_hook.installed', {base: key, auto: autoOn, session: sessionID,
+            temp_dir: tempDir, temp_source: tempDirSource,
+            flag_raw: readFileText(tempDir + 'wmpf-phone-auto.flag')});
     } catch (e) {
         emit('phone_hook.error', {base: key, error: String(e)});
     }
@@ -286,4 +315,11 @@ function install(m) {
 Process.attachModuleObserver({onAdded: install});
 attempt(() => Process.enumerateModules().forEach(install));
 setInterval(poll, POLL_MS);
-emit('phone_hook.ready', {});
+emit('phone_hook.ready', {
+    temp_dir: tempDir,
+    temp_source: tempDirSource,
+    flag_raw: readFileText(tempDir + 'wmpf-phone-auto.flag'),
+    auto: autoEnabled(),
+    session: sessionID
+});
+})();
