@@ -19,6 +19,7 @@ import (
 	"wmpfworkbench/internal/core"
 	"wmpfworkbench/internal/hostruntime"
 	"wmpfworkbench/internal/mcpserver"
+	"wmpfworkbench/internal/portconflict"
 )
 
 // runMCP serves the same core.Service in MCP mode. The stdio transport must be
@@ -109,7 +110,7 @@ func serveMCP(ctx context.Context, service *core.Service, transport string, port
 		}
 		listener, err := mcpListen(bind, port)
 		if err != nil {
-			return err
+			return portconflict.Describe(fmt.Sprintf("%s:%d", bind, port), err)
 		}
 		httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 		done := make(chan error, 1)

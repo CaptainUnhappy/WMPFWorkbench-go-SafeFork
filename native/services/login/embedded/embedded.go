@@ -54,7 +54,7 @@ func Start(resourceRoot string, port int, token string) (*Service, error) {
 	listener, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		_ = app.Close()
-		return nil, err
+		return nil, describeListenError(srv.Addr, err)
 	}
 	go func() { _ = srv.Serve(listener) }()
 	return &Service{server: srv, app: app, URL: "http://" + srv.Addr}, nil
