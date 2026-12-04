@@ -800,6 +800,13 @@ int main() {
     g_extraCmd = L" --wmpf_root_dir=\"";
     g_extraCmd += Utf8ToWide(g_rootDir);
     g_extraCmd += L"\" --enable-applet-v3";
+    // 研究用：显式关闭 Chromium 沙箱，使 renderer 可被外部调试工具注入。
+    // 只在 BROWSER 首次拉起时生效（子进程命令行已含 --wmpf_root_dir 时整段跳过），
+    // Chromium 会把该开关的沙箱策略传播给其子进程。
+    g_extraCmd += L" --no-sandbox --disable-gpu-sandbox";
+    if (getenv("WMPF_TRACE_SANDBOX") != nullptr) {
+        printf("[sandbox] --no-sandbox appended\n");
+    }
     // CDP：给 BROWSER 加 DevTools 端口（子进程会忽略该开关）
     if (const char* cdpPort = getenv("WMPF_CDP")) {
         int port = atoi(cdpPort);
