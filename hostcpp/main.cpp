@@ -222,6 +222,12 @@ static BOOL WINAPI DetourCPW(LPCWSTR app, LPWSTR cmdline,
                  g_cdpPort);
         cmd += buf;
     }
+    // 研究用：关闭 Chromium 沙箱，让 renderer 可被外部调试工具注入。
+    // 必须在这里补，不能放进 g_extraCmd：浏览器命令行自带 --wmpf_root_dir，
+    // 追加 g_extraCmd 的那段会被整段跳过（见 E57 注释）。
+    if (isWeChatAppEx && cmd.find(L"--no-sandbox") == std::wstring::npos) {
+        cmd += L" --no-sandbox --disable-gpu-sandbox";
+    }
     ++g_cpwHits;
     printf("[cpw#%d] %ls\n", g_cpwHits, cmd.substr(0, 300).c_str());
     fflush(stdout);
@@ -800,13 +806,6 @@ int main() {
     g_extraCmd = L" --wmpf_root_dir=\"";
     g_extraCmd += Utf8ToWide(g_rootDir);
     g_extraCmd += L"\" --enable-applet-v3";
-    // 研究用：显式关闭 Chromium 沙箱，使 renderer 可被外部调试工具注入。
-    // 只在 BROWSER 首次拉起时生效（子进程命令行已含 --wmpf_root_dir 时整段跳过），
-    // Chromium 会把该开关的沙箱策略传播给其子进程。
-    g_extraCmd += L" --no-sandbox --disable-gpu-sandbox";
-    if (getenv("WMPF_TRACE_SANDBOX") != nullptr) {
-        printf("[sandbox] --no-sandbox appended\n");
-    }
     // CDP：给 BROWSER 加 DevTools 端口（子进程会忽略该开关）
     if (const char* cdpPort = getenv("WMPF_CDP")) {
         int port = atoi(cdpPort);
