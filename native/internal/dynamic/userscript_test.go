@@ -78,6 +78,46 @@ func TestMatchScript(t *testing.T) {
 	}
 }
 
+func TestUserscriptGetAndUpdate(t *testing.T) {
+	m := New(t.TempDir(), func() CDP { return &fakeCDP{} })
+	added, err := m.UserscriptAdd(map[string]any{"name": "edit-me", "source": "window.__v=1;", "match": []any{"wxTEST"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := added.(map[string]any)["script"].(UserScript)
+
+	got, err := m.UserscriptGet(row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source := got.(map[string]any)["source"].(string); source != "window.__v=1;" {
+		t.Fatalf("source=%q", source)
+	}
+
+	if _, err := m.UserscriptUpdate(map[string]any{"id": row.ID, "source": "window.__v=2;", "name": "renamed"}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := m.UserscriptGet(row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := after.(map[string]any)
+	if source := payload["source"].(string); source != "window.__v=2;" {
+		t.Fatalf("source after update=%q", source)
+	}
+	script := payload["script"].(UserScript)
+	if script.ID != row.ID || script.Name != "renamed" || !script.Enabled {
+		t.Fatalf("identity or enabled state changed: %+v", script)
+	}
+	if len(script.Match) != 1 || script.Match[0] != "wxTEST" {
+		t.Fatalf("match must survive a source-only edit: %+v", script.Match)
+	}
+
+	if _, err := m.UserscriptUpdate(map[string]any{"id": "us-missing", "source": "x"}); err == nil {
+		t.Fatal("updating an unknown id must fail")
+	}
+}
+
 func TestUserscriptReloadForFiltersMatch(t *testing.T) {
 	fake := &fakeCDP{}
 	m := New(t.TempDir(), func() CDP { return fake })

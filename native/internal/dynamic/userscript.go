@@ -129,6 +129,75 @@ func (m *Manager) UserscriptList() (any, error) {
 	return map[string]any{"scripts": scripts}, nil
 }
 
+// UserscriptGet returns one stored script together with its source text. The
+// GUI needs the source to let a human edit an existing script instead of
+// deleting it and adding a new one.
+func (m *Manager) UserscriptGet(id string) (any, error) {
+	scripts, index, err := m.findScript(id)
+	if err != nil {
+		return nil, err
+	}
+	script := scripts[index]
+	source := ""
+	if script.SourceFile != "" {
+		raw, readErr := os.ReadFile(m.path(script.SourceFile))
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return nil, readErr
+		}
+		source = string(raw)
+	}
+	return map[string]any{"script": script, "source": source}, nil
+}
+
+// UserscriptUpdate rewrites an existing script in place. id and source are
+// required; name/match/runAt keep their previous values when omitted. The id,
+// injectInto and enabled state are preserved so an edit never changes whether
+// or where the script runs.
+func (m *Manager) UserscriptUpdate(args map[string]any) (any, error) {
+	id, err := requireString(args, "id")
+	if err != nil {
+		return nil, err
+	}
+	source, err := requireString(args, "source")
+	if err != nil {
+		return nil, err
+	}
+	scripts, index, err := m.findScript(id)
+	if err != nil {
+		return nil, err
+	}
+	script := scripts[index]
+	if name, ok := args["name"].(string); ok && strings.TrimSpace(name) != "" {
+		script.Name = strings.TrimSpace(name)
+	}
+	if raw, ok := args["match"].([]any); ok {
+		match := []string{}
+		for _, item := range raw {
+			if text, ok := item.(string); ok && text != "" {
+				match = append(match, text)
+			}
+		}
+		if len(match) == 0 {
+			match = []string{"*"}
+		}
+		script.Match = match
+	}
+	if runAt, ok := args["runAt"].(string); ok && runAt != "" {
+		script.RunAt = runAt
+	}
+	if script.SourceFile == "" {
+		script.SourceFile = script.ID + ".js"
+	}
+	if err := os.WriteFile(m.path(script.SourceFile), []byte(source), 0600); err != nil {
+		return nil, err
+	}
+	scripts[index] = script
+	if err := m.writeScripts(scripts); err != nil {
+		return nil, err
+	}
+	return map[string]any{"script": script}, nil
+}
+
 func (m *Manager) UserscriptSetEnabled(id string, enabled bool) (any, error) {
 	scripts, index, err := m.findScript(id)
 	if err != nil {

@@ -1357,6 +1357,16 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return nil, errors.New("动态分析未初始化")
 		}
 		return s.Dynamic.UserscriptList()
+	case "userscript.get":
+		if s.Dynamic == nil {
+			return nil, errors.New("动态分析未初始化")
+		}
+		return s.Dynamic.UserscriptGet(str(args, "id"))
+	case "userscript.update":
+		if s.Dynamic == nil {
+			return nil, errors.New("动态分析未初始化")
+		}
+		return s.Dynamic.UserscriptUpdate(args)
 	case "userscript.remove":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
