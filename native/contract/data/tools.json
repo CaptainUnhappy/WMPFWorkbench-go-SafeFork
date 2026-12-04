@@ -1423,6 +1423,69 @@
     }
   },
   {
+    "name": "userscript.get",
+    "description": "读取指定 Userscript 的元数据与源码文本，用于查看或编辑；id 必填。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "脚本或规则标识",
+          "title": "标识"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
+  },
+  {
+    "name": "userscript.update",
+    "description": "就地修改已保存的 Userscript；id 与 source 必填，name/match/runAt 省略时保留原值，脚本 id、注入目标与启用状态不变。改完需调用 userscript.reload 才会重新注入到已运行的目标。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "脚本或规则标识",
+          "title": "标识"
+        },
+        "name": {
+          "type": "string",
+          "description": "名称；省略保留原值",
+          "title": "名称"
+        },
+        "source": {
+          "type": "string",
+          "description": "JavaScript 源码文本",
+          "title": "来源"
+        },
+        "match": {
+          "type": "array",
+          "description": "AppID 匹配列表；省略保留原值",
+          "items": {
+            "type": "string"
+          },
+          "title": "AppID 匹配列表"
+        },
+        "runAt": {
+          "type": "string",
+          "description": "运行时机；省略保留原值",
+          "enum": [
+            "document_start",
+            "document_end",
+            "document_idle"
+          ],
+          "title": "运行时机"
+        }
+      },
+      "required": [
+        "id",
+        "source"
+      ]
+    }
+  },
+  {
     "name": "userscript.remove",
     "description": "删除指定 Userscript；id 必填。",
     "inputSchema": {
