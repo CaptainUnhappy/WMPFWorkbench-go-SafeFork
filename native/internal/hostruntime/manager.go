@@ -325,7 +325,7 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 		}
 	}
 	sort.Slice(old, func(i, j int) bool { return old[i].created.Before(old[j].created) })
-	for len(old) > 10 {
+	for len(old) > 5 {
 		delete(m.rows, old[0].id)
 		old = old[1:]
 	}
