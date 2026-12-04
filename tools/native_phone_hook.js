@@ -33,6 +33,7 @@ const GWLP_WNDPROC = -4;
 const HWND_MESSAGE = ptr('-3');
 
 const ACTION_TTL_MS = 60000;
+const IN_FLIGHT_TIMEOUT_MS = 2000;
 const POLL_MS = 200;
 const ALLOW_BUTTON_OFFSET = 0x650;
 const DENY_BUTTON_OFFSET = 0x658;
@@ -136,7 +137,7 @@ let staticClass = null;
 let emptyTitle = null;
 let lastActionToken = '';
 let lastActionSeen = '';
-let pendingResultToken = '';
+let inFlightAction = null;
 
 const wndProc = new NativeCallback(function (hwnd, msg, wparam, lparam) {
     if (msg === WM_APP_DESTROY) {
@@ -148,6 +149,8 @@ const wndProc = new NativeCallback(function (hwnd, msg, wparam, lparam) {
     if (msg === WM_APP_RESPOND) {
         const key = lparam.toString();
         const allow = wparam.toInt32() !== 0;
+        const pending = inFlightAction;
+        inFlightAction = null;
         const entry = activeDialogs.get(key);
         if (!entry) {
             emit('phone_manual.respond_miss', {key: key});
@@ -157,13 +160,21 @@ const wndProc = new NativeCallback(function (hwnd, msg, wparam, lparam) {
         const btn = attempt(() => dlg.add(allow ? ALLOW_BUTTON_OFFSET : DENY_BUTTON_OFFSET).readPointer());
         const handled = attempt(() => dlg.add(HANDLED_OFFSET).readU8());
         if (btn && !btn.isNull() && handled === 0) {
+            // Drop the entry before pressing: once clicked, this dialog cannot
+            // answer a later ticket, and RVA_PHONE_DTOR may lag behind or the
+            // allocator may reuse the same address for the next dialog.
+            activeDialogs.delete(key);
             buttonPressed(dlg, btn);
             emit('phone_manual.pressed', {kind: allow ? 'allow' : 'deny', key: key, tid: Process.getCurrentThreadId()});
-            if (pendingResultToken) {
-                writeResult(pendingResultToken);
-                pendingResultToken = '';
+            if (pending && pending.token) {
+                lastActionToken = pending.token;
+                writeResult(pending.token);
             }
         } else {
+            // An already-handled dialog (e.g. dismissed by the user before its
+            // destructor ran) must not consume the ticket; drop it and leave
+            // lastActionToken untouched so the next dialog handles the action.
+            if (handled !== 0) activeDialogs.delete(key);
             emit('phone_manual.press_skipped', {key: key, handled: handled});
         }
         return ptr(0);
@@ -264,14 +275,15 @@ function installHooks(m) {
 }
 
 function dispatchManual(token, kind) {
+    if (inFlightAction && Date.now() - inFlightAction.since < IN_FLIGHT_TIMEOUT_MS) return false;
     const keys = Array.from(activeDialogs.keys());
     if (!keys.length || msgHwnd.isNull()) return false;
     const key = keys[keys.length - 1];
-    pendingResultToken = token;
+    inFlightAction = {token: token, kind: kind, key: key, since: Date.now()};
     const posted = postMessageW(msgHwnd, WM_APP_RESPOND, ptr(kind === 'allow' ? 1 : 0), ptr(key));
     emit('phone_manual.dispatched', {kind: kind, key: key, posted: posted !== 0});
     if (posted === 0) {
-        pendingResultToken = '';
+        inFlightAction = null;
         return false;
     }
     return true;
@@ -281,20 +293,22 @@ function poll() {
     if (!moduleBase) return;
     if (autoEnabled() !== autoOn) applyAuto(!autoOn);
     let line = readAction();
+    if (!line) return;
+    const nl = line.indexOf('\n');
+    if (nl >= 0) line = line.substring(0, nl).trim();
     if (!line || line === lastActionToken) return;
     if (line !== lastActionSeen) {
         lastActionSeen = line;
         emit('phone_manual.action_seen', {raw: line});
     }
-    const nl = line.indexOf('\n');
-    if (nl >= 0) line = line.substring(0, nl).trim();
+    if (inFlightAction && inFlightAction.token === line && Date.now() - inFlightAction.since < IN_FLIGHT_TIMEOUT_MS) return;
     const parts = line.split('@');
     if (parts.length !== 2) return;
     const kind = parts[0];
     if (kind !== 'allow' && kind !== 'deny') return;
     const ts = parseInt(parts[1], 10);
     if (!ts || Date.now() - ts > ACTION_TTL_MS) return;
-    if (dispatchManual(line, kind)) lastActionToken = line;
+    dispatchManual(line, kind);
 }
 
 function install(m) {

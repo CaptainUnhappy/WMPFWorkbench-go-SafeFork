@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -64,9 +63,9 @@ func (s *Service) confirmPhoneDialog(ctx context.Context, args phoneArgs) (any, 
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if got := readPhoneResult(args.SessionID); got != "" {
+		if matchPhoneResult(args.SessionID, token) {
 			result["confirmed"] = true
-			result["result"] = strings.SplitN(got, "@", 2)[0]
+			result["result"] = args.Action
 			return result, nil
 		}
 		if time.Now().After(deadline) {

@@ -159,13 +159,17 @@ func readPhoneResultFile(path string) string {
 	return line
 }
 
-// readPhoneResult checks every candidate result path and returns the first fresh
-// token, so a call works whether or not the caller supplied a session id.
-func readPhoneResult(sid string) string {
+// matchPhoneResult checks every candidate result path for the exact token of
+// the in-flight call so a late receipt from an earlier timed-out call cannot
+// confirm a newer request.
+func matchPhoneResult(sid, expected string) bool {
+	if expected == "" {
+		return false
+	}
 	for _, path := range phoneControlPaths("wmpf-phone-result", sid) {
-		if token := readPhoneResultFile(path); token != "" {
-			return token
+		if readPhoneResultFile(path) == expected {
+			return true
 		}
 	}
-	return ""
+	return false
 }
