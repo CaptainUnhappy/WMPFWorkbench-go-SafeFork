@@ -7,7 +7,7 @@
 <p>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square" alt="platform">
   <img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=flat-square&logo=go" alt="go">
-  <img src="https://img.shields.io/badge/MCP-40%20tools-7C3AED?style=flat-square" alt="mcp">
+  <img src="https://img.shields.io/badge/MCP-49%20tools-7C3AED?style=flat-square" alt="mcp">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   </p>
 
@@ -32,45 +32,9 @@
 
 | 扫码登录 | 检索 | 独立启动 | 运行时调试 | 代码还原 | 包导出 | Agent 接入 |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| 微信扫码<br>账号仅存本机 | 在线 + 本地<br>离线可查 | 自带宿主<br>脱离微信 | 页面/请求/异常<br>可求值 | 加密包离线<br>还原工程 | 任意小程序<br>在线下载 | 40 个工具<br>MCP 开放 |
+| 微信扫码<br>账号仅存本机 | 在线 + 本地<br>离线可查 | 自带宿主<br>脱离微信 | 页面/请求/异常<br>可求值 | 加密包离线<br>还原工程 | 任意小程序<br>在线下载 | 49 个工具<br>MCP 开放 |
 
 </div>
-
----
-
-## 1.0.7 新增能力
-
-- **微信小程序搜索（可插拔组件）**：新增基于微信客户端同源接口的搜索能力，结果与微信「搜索小程序」一致。该能力**不内置**，需自行下载 [wx-search-dist](https://github.com/yiyihuohuo/wx-search-dist) 的发行版并放到 `data/bin/wx-search.exe`；未安装时「微信」来源在 GUI 与 MCP 中**完全不存在**，不会出现灰色选项或静默回退。装好后搜索来源变为「微信 / 应用宝 / 离线」，MCP 的 `search_mini_programs` 也以 `source=wechat` 为默认。
-- **搜索结果本地缓存**：关键词结果写入 `data/desktop/network.db` 的 `search_cache` 表，默认 10 分钟；缓存条数不少于本次 `limit` 时直接复用（返回 `cached=true` 与缓存年龄），请求更多条数时重新获取并覆盖。相同查询不会重复请求服务端。
-- **搜索界面重做**：结果区固定高度（340px）加表头吸顶，每页 10 条并可翻页；新增条数输入框（1–100），微信来源服务端固定最多 50 条；搜索改为异步任务 + 事件回传，等待期间界面不再卡死。
-- **抓包数据自动回收**：保留 7 天且最多 5 万条，每小时检查一次并回收超限/超期记录与外置 body 文件；MCP 新增 `network {action:"clear", all:true}` 显式全清（搜索结果缓存不受影响）。
-- **上下文体积优化**：`tools/list` 常驻体积从 41 KB 降到 38 KB，搜索与抓包的详细说明移入按需资源 `wmpf://reference/search`、`wmpf://reference/netlog`。
-- **可移植性修复**：微信搜索的宿主 appid 改为跟随当前活动小程序并可被 `WX_SEARCH_APPID` 覆盖；二跳跳板缺失时给出可操作提示；未安装 sidecar 时不再尝试拉起控制台程序（`CREATE_NO_WINDOW`）。
-- **稳定性修复**：GUI 中微信结果曾因缺少 `kind` 字段被前端当作软件类结果全部过滤；诊断 ZIP 并发写会在 Windows 上 rename 失败；`config` 锁文件在并发首次创建时会被系统短暂拒绝；网络库的大 body 外置写入会阻塞整条写入队列。
-- **版本**：界面版本号更新为 1.0.7。
-
----
-
-## 1.0.6 新增能力
-
-- **二跳窗口隐身、显隐可控**：二跳期间始终隐藏跳板窗口（透明分层、移出任务栏，同时保持 `WS_VISIBLE`，避免 Chromium 停止合成）；目标激活后先关闭跳板、等待 350ms，再仅在用户未勾选隐藏时恢复目标窗口。GUI 遵守 `hide_miniapp_window` 偏好，每行新增「隐藏窗口 / 显示窗口」切换按钮。
-- **失焦 / 隐藏下投屏保活与交互**：宿主为 `WeChatAppEx` 注入 `--disable-backgrounding-occluded-windows`、`--disable-renderer-backgrounding`、`--disable-background-timer-throttling`、`--disable-features=CalculateNativeWinOcclusion`；调试桥下发 `Emulation.setFocusEmulationEnabled`，目标切换时自动重订阅 `Page.startScreencast`，并把上游 `visible:false` 改写为 `true` 转发。隐藏窗口不再出现 `The tab is inactive`，鼠标点击等输入仍被响应。
-- **多调试桥并发**：移除单会话限制（最多 16 个并发），按会话分配互不重叠的端口对（`9421/62000`、`9422/62001`…）、独立 profile 槽位与文件锁；MCP 的 `cdp_connect` / `cdp_evaluate` / `cdp_send` 支持可选 `session_id` 路由，GUI 会话行显示 CDP 端口、可切换活动桥并单独关闭，关闭 A 不影响 B。
-- **配套与验证**：`tools.json` 为 cdp 工具补充 `session_id` schema；新增端口/槽位隔离、双桥并发、二跳显隐、投屏可见性改写等自动化测试，并完成真机端到端验收（隐藏窗口收到真实 JPEG 帧、鼠标点击被 ack、双桥并发互不干扰）。
-- **DevTools Sources 可用**：修复 applet 出站消息在解析阶段被 executionContext 白名单丢弃的问题，`Debugger.scriptParsed`、脚本源码与断点/暂停事件可正常到达调试桥；Sources 面板可列出脚本、查看源码并下断点。
-- **版本与隐私**：界面版本号更新为 1.0.6；诊断导出的测试夹具不再包含真实账号标识。
-- **已知限制**：多个独立宿主用同一微信账号登录时，后登录者会挤掉先登录者的 applet；端口 / profile / CDP 层可干净共存，但同时运行多个活跃 applet 仍需每个宿主使用不同账号。
-
----
-
-## 1.0.5 新增能力
-
-- **任意小程序启动**：已收录 AppID 直启；未收录 AppID 通过可配置 `bridge_appid` 走二跳打开，目标激活后真实关闭跳板，CDP 不再回连跳板。
-- **运行期分析**：新增路由地图与跳转守卫、wx API 应用层抓包、云函数捕获与显式重放；捕获记录支持筛选、排序、分页、批量删除和一键重放。
-- **自定义脚本**：新增持久 Userscript，保存后按 AppID 在目标 setup 阶段自动注入。
-- **敏感信息扫描**：默认规则扩展至 26 条，默认扫描当前打开小程序的已还原源码，支持自定义规则、HTML 报告、分页与原始内容展示。
-- **账号与启动稳定性**：统一账号目录，兼容 QR 图片多种返回形式，增加 `-109` 凭据过期诊断；修正 AutoLogin 后的就绪判定，启动更少失败。
-- **GUI / MCP**：分组侧栏、白天/黑夜主题、模块化前端文件、DevTools 默认浏览器打开；MCP 扩展至 40 个中文工具。
 
 ---
 
@@ -172,7 +136,7 @@
 <br><br>
 
 ### Userscript
-持久脚本保存后按 AppID 自动注入
+持久脚本保存后按 AppID 自动注入；列表内可点「修改」把脚本载入编辑器就地改源码（MCP 对应 `userscript.get` / `userscript.update`）
 
 <img src="docs/images/wx_06.png" alt="Userscript" width="860">
 
@@ -200,7 +164,7 @@
 <br><br>
 
 ### MCP 工具面板
-40 项工具可搜索、分组、逐项或批量开关
+49 项工具可搜索、分组、逐项或批量开关
 
 <img src="docs/images/wx_10.png" alt="MCP 工具面板" width="860">
 
@@ -285,7 +249,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 5. 同一页面的「导出小程序包」区域可**导出任意小程序的完整 wxapkg**（输入 appid 或选中搜索结果，设置导出目录，可选版本类型 / 解包 / 美化）。导出为后台任务，界面显示真实的分包/文件进度；无需先成功启动该小程序。
 6. 在概览复制 HTTP 或 stdio 配置给 Agent。推荐 HTTP，与 GUI 共用运行会话；stdio 会创建独立进程，共享账号与开关但会话独立。
 
-> 端口：调试桥 `9421` / `62000`，MCP `18767`，登录服务 `18766`。端口占用时先停止服务并在概览更换后重启。
+> 端口：调试桥 `9421` / `62000`，MCP `18767`，登录服务 `18766`。端口占用时先停止服务并在概览更换后重启；启动日志会写明被占用的具体端口与占用情况。
 >
 > **MCP 监听地址**：在「运行概览 → 服务与端口」可选择 `127.0.0.1`（仅本机，默认）或 `0.0.0.0`（允许局域网访问）。保存后 MCP 服务会自动重启并立即按新地址监听。`0.0.0.0` 会把服务暴露到局域网，请确保 `mcp_token` 有效且仅在可信网络中使用；复制的 HTTP 配置仍以 `127.0.0.1` 为目标，跨设备访问时需手动改为运行机器的局域网 IP。
 
@@ -307,17 +271,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 
 ---
 
-## MCP 工具（18 个）
+## MCP 工具（49 个）
 
 | 分组 | 工具 |
 |:---|:---|
 | 搜索与索引 | `search_mini_programs` · `get_app_detail` · `index` |
 | 账号 | `login_status` |
-| 运行时 | `launch` · `close_runtime` · `runtime_status` |
-| 调试 | `cdp_connect` · `cdp_evaluate` · `cdp_send` · `cdp_events` · `cdp_local_targets` · `cdp_scripts` |
+| 运行时 | `launch` · `close_runtime` · `jump_mini_program` · `confirm_phone_dialog` · `runtime_status` |
+| 调试 | `cdp_local_targets` · `cdp_connect` · `cdp_select` · `cdp_evaluate` · `cdp_send` · `cdp.breakpoint` · `cdp_events` · `cdp_scripts` · `console.list` · `console.eval` · `fetch` |
+| 网络 | `netlog` · `network` |
 | 源码 | `decrypt_wxapkg` · `extract_api_surface` |
-| 包导出 | `export_mini_program` · `export_status` |
-| 网络 | `netlog` |
+| 包导出 | `export_mini_program` · `export_status` · `package.resolve` |
+| Userscript | `userscript.add` · `userscript.list` · `userscript.get` · `userscript.update` · `userscript.remove` · `userscript.enable` · `userscript.disable` · `userscript.reload` |
+| 云函数捕获 | `cloud_capture.install` · `cloud_capture.list` · `cloud_capture.replay` · `cloud_capture.delete` |
+| wx API 抓包 | `wxapi.capture` · `wxapi.list` · `wxapi.replay` · `wxapi.delete` |
+| 路由 | `route.list` · `route.navigate` · `route.guard` |
+| 敏感扫描 | `scan.rules` · `scan.run` · `scan.report` |
 
 完整参数说明见 [MCP 工具说明](docs/MCP工具说明.md)。源码有两条路：`decrypt_wxapkg` 离线还原本机已有的 `wxapkg`；或经 `cdp_events` 取 `scriptId` 后用 `cdp_scripts` 分页读取运行时明文。`Page.getFrameTree` 因当前引擎已确认的崩溃问题明确禁用。
 

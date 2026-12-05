@@ -222,6 +222,12 @@ static BOOL WINAPI DetourCPW(LPCWSTR app, LPWSTR cmdline,
                  g_cdpPort);
         cmd += buf;
     }
+    // 研究用：关闭 Chromium 沙箱，让 renderer 可被外部调试工具注入。
+    // 必须在这里补，不能放进 g_extraCmd：浏览器命令行自带 --wmpf_root_dir，
+    // 追加 g_extraCmd 的那段会被整段跳过（见 E57 注释）。
+    if (isWeChatAppEx && cmd.find(L"--no-sandbox") == std::wstring::npos) {
+        cmd += L" --no-sandbox --disable-gpu-sandbox";
+    }
     ++g_cpwHits;
     printf("[cpw#%d] %ls\n", g_cpwHits, cmd.substr(0, 300).c_str());
     fflush(stdout);

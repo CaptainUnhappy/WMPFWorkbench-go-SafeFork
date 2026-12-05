@@ -1,6 +1,6 @@
 # MCP 工具与迁移
 
-原来的 29 项包含过细的索引/NetLog 操作、重复的状态入口，以及只返回固定文档的工具。当前公开 40 项（原 19 项 + 2026-11-26 新增动态分析 21 项），按明确参数区分同一任务的来源或动作；固定说明由 MCP resources 提供。2026-11-13 新增 `cdp_events`，移除含已失效 runtime 分支的 `source_export`（其 `source=local` 分支原本可导出本地明文材料与 `report.json`；现由 `get_app_detail` / `index(action="packages")` 提供信息，不再落盘）。`decrypt_wxapkg` 提供本地离线解密能力（原先认为 V1MMWX 静态不可解，实测可用，见下文）。2026-11-22 新增 `export_mini_program` / `export_status`：从应用宝远端**在线下载任意小程序完整 wxapkg**（与离线 `decrypt_wxapkg` 互补）。
+原来的 29 项包含过细的索引/NetLog 操作、重复的状态入口，以及只返回固定文档的工具。当前公开 49 项，按明确参数区分同一任务的来源或动作；固定说明由 MCP resources 提供。2026-11-13 新增 `cdp_events`，移除含已失效 runtime 分支的 `source_export`（其 `source=local` 分支原本可导出本地明文材料与 `report.json`；现由 `get_app_detail` / `index(action="packages")` 提供信息，不再落盘）。`decrypt_wxapkg` 提供本地离线解密能力（原先认为 V1MMWX 静态不可解，实测可用，见下文）。2026-11-22 新增 `export_mini_program` / `export_status`：从应用宝远端**在线下载任意小程序完整 wxapkg**（与离线 `decrypt_wxapkg` 互补）。
 
 | 当前工具 | 职责 | 原入口迁移 |
 |---|---|---|
@@ -22,12 +22,19 @@
 | `decrypt_wxapkg` | 离线解密本机 V1MMWX 包并还原工程目录（新增） | 原无对应能力 |
 | `export_mini_program` | 提交在线导出任务（appid/username），立即返回 `task_id` | 新增；与离线 `decrypt_wxapkg` 互补 |
 | `export_status` | `action=status/list/cancel`，查询导出任务进度与结果 | 新增 |
-| `cloud_capture.install/list/replay` | 运行期 `wx.cloud.callFunction` 捕获与显式重放 | 新增 |
-| `userscript.add/list/remove/enable/disable/reload` | 持久 Userscript 管理与 CDP 重注入 | 新增 |
+| `cloud_capture.install/list/replay/delete` | 运行期 `wx.cloud.callFunction` 捕获、显式重放与批量删除 | 新增 |
+| `userscript.add/list/get/update/remove/enable/disable/reload` | 持久 Userscript 管理、源码读取与就地编辑、CDP 重注入 | 新增 |
 | `wxapi.capture/list/replay/delete` | 分类捕获 `wx.request`、storage、native bridge，显式重放与批量删除 | 新增 |
 | `route.list/navigate/guard` | 路由清单、安全导航链与跳转守卫 | 新增 |
 | `scan.rules/run/report` | 自定义扫描规则、目录扫描与 HTML 报告 | 新增 |
 | `package.resolve` | 解析本地包路径、来源与版本元数据 | 新增 |
+| `jump_mini_program` | 在已运行的小程序内发起跳转，native JSAPI 层改写目标 AppID，无需点击 | 新增 |
+| `confirm_phone_dialog` | 手机号授权弹窗：`auto` 开关零弹窗直通，`action=allow/deny` 确认当前弹窗 | 新增 |
+| `cdp_select` | 多会话下显式切换活动调试桥；有可用连接则复用，不关闭其他会话 | 新增 |
+| `cdp.breakpoint` | 断点封装：按脚本名/行列或 scriptId 下断点、移除、查看 | 新增 |
+| `console.list` / `console.eval` | 结构化读取 console 输出 / 在页面上下文求值并返回 console 风格结果 | 新增 |
+| `fetch` | CDP Fetch 域请求拦截与自动放行 | 新增 |
+| `network` | CDP 网络抓包：list/get/body/search/ws/diff/clear/delete | 新增 |
 
 `decrypt_wxapkg` 是**异步任务**：`action=start` 建任务后立即返回 `task_id`（实测 0.05s），CLI 在后台线程执行，因此不占用 MCP 会话；随后用 `action=status`（省略 `task_id` 取最近任务）轮询进度，`action=list` 看最近任务，`action=cancel` 终止。状态同时写内存和 `data/desktop/decrypt/<task_id>/status.json`，stdio 多进程与 HTTP 单进程都能按 `task_id` 查询。
 

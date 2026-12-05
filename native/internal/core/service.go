@@ -1197,6 +1197,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-window-mode-"+sid+".txt"))
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-close-bridge-"+sid+".txt"))
 		clearNativeJumpHookForSession(sid)
+		clearPhoneDialogForSession(sid)
 		var closingConn *cdp.Session
 		s.mu.Lock()
 		delete(s.twoHop, sid)
@@ -1269,6 +1270,12 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return nil, err
 		}
 		return s.jumpMiniProgram(ctx, parsed)
+	case "confirm_phone_dialog":
+		parsed, err := validatePhoneArgs(args)
+		if err != nil {
+			return nil, err
+		}
+		return s.confirmPhoneDialog(ctx, parsed)
 	case "cdp_events":
 		conn := s.current()
 		if conn == nil {
@@ -1350,6 +1357,16 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return nil, errors.New("动态分析未初始化")
 		}
 		return s.Dynamic.UserscriptList()
+	case "userscript.get":
+		if s.Dynamic == nil {
+			return nil, errors.New("动态分析未初始化")
+		}
+		return s.Dynamic.UserscriptGet(str(args, "id"))
+	case "userscript.update":
+		if s.Dynamic == nil {
+			return nil, errors.New("动态分析未初始化")
+		}
+		return s.Dynamic.UserscriptUpdate(args)
 	case "userscript.remove":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")

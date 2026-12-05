@@ -197,6 +197,41 @@
     }
   },
   {
+    "name": "confirm_phone_dialog",
+    "description": "处理小程序手机号授权弹窗（wx.getPhoneNumber）。该弹窗由 Chromium 原生 Views 绘制，CDP 无法命中/点击；本工具通过 native hook 直接完成「确认/拒绝」或「自动允许」，无需识别界面或坐标。\n\n两种能力：\n1) 手动（action）：action=allow/deny 对当前正在显示的手机号授权弹窗执行确认或拒绝。不传 action 且不传 auto 时，默认等价于 action=allow（即裸调用=确认当前弹窗）。\n2) 自动开关（auto）：auto=true/false 显式设置持久「自动允许」开关。开启后手机号弹窗在渲染前即被截断并直接回调允许（零弹窗、零点击、无网络请求）。该参数为显式设置：不传它时不会修改开关状态。安装默认即为开启。\n\n典型用法：\n- 关闭自动允许、改手动点确认：{\"auto\": false}，随后 {\"action\": \"allow\"}。\n- 仅确认当前弹窗：{} 或 {\"action\": \"allow\"}。\n- 拒绝：{\"action\": \"deny\"}。\n\n前置：需先 launch（并由本工作台观测器随宿主进程加载 native hook），且目标小程序浏览器进程在运行。仅作用于手机号授权弹窗，不影响其他类型弹窗。\n返回：auto=当前开关是否开启；auto_changed=本次是否修改了开关；manual_dispatched=是否派发了手动动作；confirmed/result=是否观测到 native hook 完成动作。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny"
+          ],
+          "title": "手动动作",
+          "description": "对当前显示的手机号授权弹窗执行 allow(确认) 或 deny(拒绝)。不传且未传 auto 时默认 allow。"
+        },
+        "auto": {
+          "type": "boolean",
+          "title": "自动允许开关",
+          "description": "显式设置持久「自动允许」开关：true=开启(弹窗截断并直接允许)，false=关闭(弹窗正常显示，改用手动)。不传=不修改当前开关。"
+        },
+        "session_id": {
+          "type": "string",
+          "title": "会话 ID",
+          "description": "目标运行会话；省略时使用当前活动会话。"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "default": 5000,
+          "title": "等待确认毫秒",
+          "description": "等待 native hook 回执的超时（1000-60000）。"
+        }
+      }
+    }
+  },
+  {
     "name": "login_status",
     "description": "当前选择账号的公开信息；不返回 Cookie、令牌或登录票据。",
     "inputSchema": {
@@ -1385,6 +1420,69 @@
     "inputSchema": {
       "type": "object",
       "properties": {}
+    }
+  },
+  {
+    "name": "userscript.get",
+    "description": "读取指定 Userscript 的元数据与源码文本，用于查看或编辑；id 必填。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "脚本或规则标识",
+          "title": "标识"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
+  },
+  {
+    "name": "userscript.update",
+    "description": "就地修改已保存的 Userscript；id 与 source 必填，name/match/runAt 省略时保留原值，脚本 id、注入目标与启用状态不变。改完需调用 userscript.reload 才会重新注入到已运行的目标。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "脚本或规则标识",
+          "title": "标识"
+        },
+        "name": {
+          "type": "string",
+          "description": "名称；省略保留原值",
+          "title": "名称"
+        },
+        "source": {
+          "type": "string",
+          "description": "JavaScript 源码文本",
+          "title": "来源"
+        },
+        "match": {
+          "type": "array",
+          "description": "AppID 匹配列表；省略保留原值",
+          "items": {
+            "type": "string"
+          },
+          "title": "AppID 匹配列表"
+        },
+        "runAt": {
+          "type": "string",
+          "description": "运行时机；省略保留原值",
+          "enum": [
+            "document_start",
+            "document_end",
+            "document_idle"
+          ],
+          "title": "运行时机"
+        }
+      },
+      "required": [
+        "id",
+        "source"
+      ]
     }
   },
   {

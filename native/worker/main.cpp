@@ -140,10 +140,14 @@ struct Observer{
   self->cloakOneWindow(hwnd,pid);
   return TRUE;
  }
- bool initialize(){if(strcmp(frida_version_string(),"17.2.17")){log("worker.version_error");return false;}events.open(fs::u8path(cfg.out)/"events.jsonl",std::ios::app);manager=frida_device_manager_new();GError*err=nullptr;device=frida_device_manager_get_device_by_type_sync(manager,FRIDA_DEVICE_TYPE_LOCAL,5000,nullptr,&err);if(!device){if(err)g_error_free(err);return false;}job=CreateJobObjectW(nullptr,nullptr);JOBOBJECT_EXTENDED_LIMIT_INFORMATION info={};info.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;if(!job||!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&info,sizeof(info)))return false;std::string event="Local\\WmpfNativeLogin_"+std::to_string(GetCurrentProcessId())+"_"+std::to_string(GetTickCount64());login=CreateEventW(nullptr,TRUE,FALSE,wide(event).c_str());if(!login)return false;std::string cfgPreamble="const launchConfig={appid:"+quote(cfg.appid)+",sessionId:"+quote(cfg.sessionID)+",targetPort:"+std::to_string(cfg.targetPort)+"};\n";source=cfgPreamble+observationSource+"\n"+debugSource;
+ bool initialize(){if(strcmp(frida_version_string(),"17.2.17")){log("worker.version_error");return false;}events.open(fs::u8path(cfg.out)/"events.jsonl",std::ios::app);manager=frida_device_manager_new();GError*err=nullptr;device=frida_device_manager_get_device_by_type_sync(manager,FRIDA_DEVICE_TYPE_LOCAL,5000,nullptr,&err);if(!device){if(err)g_error_free(err);return false;}job=CreateJobObjectW(nullptr,nullptr);JOBOBJECT_EXTENDED_LIMIT_INFORMATION info={};info.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;if(!job||!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&info,sizeof(info)))return false;std::string event="Local\\WmpfNativeLogin_"+std::to_string(GetCurrentProcessId())+"_"+std::to_string(GetTickCount64());login=CreateEventW(nullptr,TRUE,FALSE,wide(event).c_str());if(!login)return false;std::string cfgPreamble="const launchConfig={appid:"+quote(cfg.appid)+",sessionId:"+quote(cfg.sessionID)+",targetPort:"+std::to_string(cfg.targetPort)+",tempDir:"+quote(tempDirUtf8())+"};\n";source=cfgPreamble+observationSource+"\n"+debugSource;
 #ifdef NATIVE_APPID_HOOK_SOURCE
 source += "\n";
 source += NATIVE_APPID_HOOK_SOURCE;
+#endif
+#ifdef NATIVE_PHONE_HOOK_SOURCE
+source += "\n";
+source += NATIVE_PHONE_HOOK_SOURCE;
 #endif
 #ifdef NATIVE_DEVTOOLS_FILTER_SOURCE
 source += "\n";
