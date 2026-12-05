@@ -353,7 +353,7 @@ WMPFWorkbench-go/
 
 - **公众号**：荧惑安全（工具更新、技术文章与问题答疑）
 
-提问题或功能建议，欢迎在公众号留言。提交 Issue 前建议先查阅 [MCP 工具说明](docs/MCP工具说明.md) 与已知限制。。提交 Issue 前建议先查阅 [MCP 工具说明](docs/MCP工具说明.md) 与已知限制。
+提问题或功能建议，欢迎在公众号留言。提交 Issue 前建议先查阅 [MCP 工具说明](docs/MCP工具说明.md) 与已知限制。
 
 <div align="center">
 
