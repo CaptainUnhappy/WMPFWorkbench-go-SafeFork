@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+// wxAPISource audits wx.request/storage/WeixinJSBridge calls in-page.
+// The PC adapter (WAPCAdapterAppIndex.js) shares a single WeixinJSBridge object
+// between the top AppIndex frame and the WAServiceMainContext frame, and its
+// on()/subscribe() handlers are single-slot setters (p[event] = cb). Calling
+// bridge.on('onRequestTaskStateChange', ...) here overwrites WAServiceMainContext's
+// listener and drops every wx.request callback. Observe state events passively
+// via subscribeHandler instead, and deduplicate hooks by bridge object identity.
 const wxAPISource = `(() => {
   const state = window.__wmpfWxAudit || (window.__wmpfWxAudit = {installed:true, version:2, userConfigured:false, categories:{request:true, storage:true, bridge:true}, calls:[], seq:0});
   if (!state.version || !state.userConfigured) {
@@ -13,10 +20,27 @@ const wxAPISource = `(() => {
     state.categories = {request:true, storage:true, bridge:true};
   }
   const seen = window.__wmpfWxSeen || (window.__wmpfWxSeen = new WeakSet());
+  const seenBridges = window.__wmpfWxSeenBridges || (window.__wmpfWxSeenBridges = new WeakSet());
   const record = (category, api, args, result, error, durationMs) => {
     if (!state.categories[category]) return;
     state.calls.unshift({id:'wx-'+(++state.seq)+'-'+Date.now(), category:category, api:api, args:args||{}, result:result||null, error:error||null, durationMs:durationMs==null?null:durationMs, capturedAt:Date.now()});
     if (state.calls.length > 200) state.calls.length = 200;
+  };
+  const enrichRequestResult = result => {
+    if (!result || typeof result !== 'object') return;
+    const taskId = result.requestTaskId;
+    if (taskId == null) return;
+    const call = state.calls.find(c => c.result && c.result.requestTaskId === taskId);
+    if (!call) return;
+    call.statusCode = result.statusCode || result.status || call.statusCode;
+    call.responseHeaders = result.header || result.headers || call.responseHeaders;
+    call.responseBody = result.data !== undefined ? result.data : call.responseBody;
+    call.completedAt = Date.now();
+    call.durationMs = call.completedAt - call.capturedAt;
+    call.result = Object.assign({}, call.result || {}, result);
+    if (window.__wmpfWxReplayTaskId != null && result.requestTaskId === window.__wmpfWxReplayTaskId) {
+      window.__wmpfWxReplay = {ok:true, result:result};
+    }
   };
   const install = w => {
     try {
@@ -40,54 +64,29 @@ const wxAPISource = `(() => {
           wx[name] = function(args) { const started = Date.now(); const result = original(args); record('storage','wx.'+name,args,result,null,Date.now()-started); return result; };
         }
       }
-      const enrichRequestResult = result => {
-        if (!result || typeof result !== 'object') return;
-        const taskId = result.requestTaskId;
-        if (taskId == null) return;
-        const call = state.calls.find(c => c.result && c.result.requestTaskId === taskId);
-        if (!call) return;
-        call.statusCode = result.statusCode || result.status || call.statusCode;
-        call.responseHeaders = result.header || result.headers || call.responseHeaders;
-        call.responseBody = result.data !== undefined ? result.data : call.responseBody;
-        call.completedAt = Date.now();
-        call.durationMs = call.completedAt - call.capturedAt;
-        call.result = Object.assign({}, call.result || {}, result);
-        if (window.__wmpfWxReplayTaskId != null && result.requestTaskId === window.__wmpfWxReplayTaskId) {
-          window.__wmpfWxReplay = {ok:true, result:result};
+      if (bridge && !seenBridges.has(bridge)) {
+        seenBridges.add(bridge);
+        if (typeof bridge.invoke === 'function') {
+          const original = bridge.invoke.bind(bridge);
+          bridge.invoke = function(name, args, callback, ...rest) {
+            const started = Date.now();
+            const wrapped = function(result) {
+              record('bridge', name, args, result, null, Date.now() - started);
+              enrichRequestResult(result);
+              if (typeof callback === 'function') return callback.apply(this, arguments);
+            };
+            return original(name, args, wrapped, ...rest);
+          };
         }
-      };
-      if (bridge && typeof bridge.invoke === 'function') {
-        const original = bridge.invoke.bind(bridge);
-        bridge.invoke = function(name, args, callback) {
-          const started = Date.now();
-          return original(name, args, function(result){ record('bridge',name,args,result,null,Date.now()-started); enrichRequestResult(result); if(callback)callback(result); });
-        };
-      }
-      if (bridge && typeof bridge.on === 'function') {
-        const originalOn = bridge.on.bind(bridge);
-        bridge.on = function(name, callback) {
-          if (name === 'onRequestTaskStateChange') {
-            const wrapped = function(result) { enrichRequestResult(result); if (callback) return callback(result); };
-            return originalOn(name, wrapped);
-          }
-          return originalOn(name, callback);
-        };
-      }
-      if (bridge && typeof bridge.subscribe === 'function') {
-        const originalSubscribe = bridge.subscribe.bind(bridge);
-        bridge.subscribe = function(name, callback) {
-          if (name === 'onRequestTaskStateChange') {
-            const wrapped = function(result) { enrichRequestResult(result); if (callback) return callback(result); };
-            return originalSubscribe(name, wrapped);
-          }
-          return originalSubscribe(name, callback);
-        };
-      }
-      if (bridge && typeof bridge.on === 'function') {
-        try { bridge.on('onRequestTaskStateChange', function(result) { enrichRequestResult(result); }); } catch (e) {}
-      }
-      if (bridge && typeof bridge.subscribe === 'function') {
-        try { bridge.subscribe('onRequestTaskStateChange', function(result) { enrichRequestResult(result); }); } catch (e) {}
+        if (typeof bridge.subscribeHandler === 'function') {
+          const originalSub = bridge.subscribeHandler.bind(bridge);
+          bridge.subscribeHandler = function(name, data, ...rest) {
+            if (name === 'onRequestTaskStateChange') {
+              try { enrichRequestResult(data); } catch (e) {}
+            }
+            return originalSub(name, data, ...rest);
+          };
+        }
       }
       return true;
     } catch (e) { return false; }
