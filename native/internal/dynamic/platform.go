@@ -42,57 +42,89 @@ const platformSpoofSource = `((initialTarget) => {
     }
   };
 
-  const patchWx = (wx, getT) => {
+  const patchWx = (w, wx, getT) => {
     if (!wx || typeof wx !== 'object' || seenWx.has(wx)) return false;
     seenWx.add(wx);
+    const overrides = {};
     for (const syncName of ['getSystemInfoSync', 'getDeviceInfo']) {
       if (typeof wx[syncName] !== 'function') continue;
       const orig = wx[syncName].bind(wx);
-      try {
-        wx[syncName] = function(...args) {
-          return applyPlatform(orig(...args), getT());
-        };
-      } catch (e) {}
+      overrides[syncName] = function(...args) {
+        return applyPlatform(orig(...args), getT());
+      };
     }
     for (const asyncName of ['getSystemInfo', 'getSystemInfoAsync']) {
       if (typeof wx[asyncName] !== 'function') continue;
       const orig = wx[asyncName].bind(wx);
-      try {
-        wx[asyncName] = function(opts, ...rest) {
-          const t = getT();
-          if (!t) return orig(opts, ...rest);
-          if (opts && typeof opts === 'object') {
-            const wrapped = Object.assign({}, opts);
-            if (typeof opts.success === 'function') {
-              wrapped.success = function(res, ...more) { return opts.success.call(this, applyPlatform(res, getT()), ...more); };
-            }
-            if (typeof opts.complete === 'function') {
-              wrapped.complete = function(res, ...more) { return opts.complete.call(this, applyPlatform(res, getT()), ...more); };
-            }
-            const ret = orig(wrapped, ...rest);
-            if (ret && typeof ret.then === 'function') {
-              return ret.then(res => applyPlatform(res, getT()));
-            }
-            return ret;
+      overrides[asyncName] = function(opts, ...rest) {
+        const t = getT();
+        if (!t) return orig(opts, ...rest);
+        if (opts && typeof opts === 'object') {
+          const wrapped = Object.assign({}, opts);
+          if (typeof opts.success === 'function') {
+            wrapped.success = function(res, ...more) { return opts.success.call(this, applyPlatform(res, getT()), ...more); };
           }
-          const ret = orig(opts, ...rest);
+          if (typeof opts.complete === 'function') {
+            wrapped.complete = function(res, ...more) { return opts.complete.call(this, applyPlatform(res, getT()), ...more); };
+          }
+          const ret = orig(wrapped, ...rest);
           if (ret && typeof ret.then === 'function') {
             return ret.then(res => applyPlatform(res, getT()));
           }
           return ret;
-        };
-      } catch (e) {}
+        }
+        const ret = orig(opts, ...rest);
+        if (ret && typeof ret.then === 'function') {
+          return ret.then(res => applyPlatform(res, getT()));
+        }
+        return ret;
+      };
     }
     if (typeof wx.getPlatform === 'function') {
       const orig = wx.getPlatform.bind(wx);
+      overrides.getPlatform = function(...args) {
+        const res = orig(...args);
+        const t = getT();
+        if (!t) return res;
+        if (typeof res === 'string') return t;
+        return applyPlatform(res, t);
+      };
+    }
+    const names = Object.keys(overrides);
+    if (!names.length) return false;
+    let allPatched = true;
+    for (const name of names) {
+      const fn = overrides[name];
+      let ok = false;
       try {
-        wx.getPlatform = function(...args) {
-          const res = orig(...args);
-          const t = getT();
-          if (!t) return res;
-          if (typeof res === 'string') return t;
-          return applyPlatform(res, t);
-        };
+        wx[name] = fn;
+        ok = wx[name] === fn;
+      } catch (e) {}
+      if (!ok) {
+        try {
+          Object.defineProperty(wx, name, {value: fn, writable: true, enumerable: true, configurable: true});
+          ok = wx[name] === fn;
+        } catch (e) {}
+      }
+      if (!ok) allPatched = false;
+    }
+    if (!allPatched && typeof Proxy === 'function') {
+      try {
+        const proxied = new Proxy(wx, {
+          get(target, prop, receiver) {
+            if (Object.prototype.hasOwnProperty.call(overrides, prop)) return overrides[prop];
+            const val = Reflect.get(target, prop, target);
+            return typeof val === 'function' ? val.bind(target) : val;
+          }
+        });
+        seenWx.add(proxied);
+        let replaced = false;
+        try { w.wx = proxied; replaced = w.wx === proxied; } catch (e) {}
+        if (!replaced) {
+          try {
+            Object.defineProperty(w, 'wx', {value: proxied, writable: true, enumerable: true, configurable: true});
+          } catch (e) {}
+        }
       } catch (e) {}
     }
     state.patched++;
@@ -110,7 +142,7 @@ const platformSpoofSource = `((initialTarget) => {
       }
       const getT = () => String((w.__wmpfPlatformSpoof ? w.__wmpfPlatformSpoof.target : state.target) || '');
       if (w.wx) {
-        patchWx(w.wx, getT);
+        patchWx(w, w.wx, getT);
       } else if (!seenWin.has(w) && !('wx' in w)) {
         seenWin.add(w);
         try {
@@ -121,7 +153,7 @@ const platformSpoofSource = `((initialTarget) => {
             get() { return held; },
             set(v) {
               held = v;
-              if (v) patchWx(v, getT);
+              if (v) patchWx(w, v, getT);
             }
           });
         } catch (e) {}
