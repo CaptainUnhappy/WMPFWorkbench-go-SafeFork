@@ -34,8 +34,8 @@ func IsInUse(err error) bool {
 		"only one usage of each socket address",
 		"address already in use",
 		"address in use",
-		"wsaEADDRINUSE",
-		"10048",
+		"wsaeaddruse",
+		"errno 10048",
 	} {
 		if strings.Contains(msg, strings.ToLower(marker)) {
 			return true
@@ -57,12 +57,20 @@ func Describe(addr string, err error) error {
 	if listening(addr) {
 		detail += "（该端口当前有程序在监听）"
 	}
-	return fmt.Errorf("%s。原始错误：%v", detail, err)
+	return fmt.Errorf("%s。原始错误：%w", detail, err)
 }
 
 // listening probes the address so the message can distinguish "another process
 // holds it" from a transient bind failure. Best effort only.
 func listening(addr string) bool {
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		switch host {
+		case "", "0.0.0.0":
+			addr = net.JoinHostPort("127.0.0.1", port)
+		case "::":
+			addr = net.JoinHostPort("::1", port)
+		}
+	}
 	conn, dialErr := net.DialTimeout("tcp", addr, 300*time.Millisecond)
 	if dialErr != nil {
 		return false
