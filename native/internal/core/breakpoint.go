@@ -325,6 +325,7 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 		if errors.Is(err, cdp.ErrCursor) {
 			// The cursor belonged to a previous connection; restart from now.
 			if page, rerr := conn.Buffer.Read(ctx, readOpts(map[string]any{"limit": 1, "since": "now"}, 0)); rerr == nil {
+				t.saveCursor(conn, page.NextCursor)
 				return map[string]any{"ok": false, "error": "断点游标已失效（连接已重连），已重置；请重新 set 后 hit",
 					"cursor": page.NextCursor}, nil
 			}

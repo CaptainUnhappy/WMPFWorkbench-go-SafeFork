@@ -94,14 +94,31 @@ func (m *Manager) writeRules(rules []ScanRule) error {
 	if err != nil {
 		return err
 	}
-	tmp := m.rulesPath() + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(m.rulesPath()), "scan-rules.json.tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, m.rulesPath())
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	_ = tmp.Chmod(0600)
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, m.rulesPath()); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) ScanRules(args map[string]any) (any, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	action := "list"
 	if value, ok := args["action"].(string); ok && value != "" {
 		action = value

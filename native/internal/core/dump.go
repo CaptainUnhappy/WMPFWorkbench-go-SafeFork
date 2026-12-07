@@ -14,6 +14,20 @@ import (
 	"wmpfworkbench/internal/dumpclient"
 )
 
+func (s *Service) validateExportTarget(dir string) error {
+	clean := filepath.Clean(dir)
+	if clean == filepath.VolumeName(clean)+string(os.PathSeparator) {
+		return fmt.Errorf("导出目录不能是程序根目录或磁盘根目录")
+	}
+	if s.Paths.Root != "" && strings.EqualFold(clean, filepath.Clean(s.Paths.Root)) {
+		return fmt.Errorf("导出目录不能是程序根目录或磁盘根目录")
+	}
+	if s.Paths.Data != "" && strings.EqualFold(clean, filepath.Clean(s.Paths.Data)) {
+		return fmt.Errorf("导出目录不能是运行数据目录")
+	}
+	return nil
+}
+
 // exportDir resolves the configured package export directory. When unset it
 // falls back to <root>/out/wxapkg-export; a relative value resolves under root.
 func (s *Service) exportDir() (string, error) {
@@ -29,9 +43,8 @@ func (s *Service) exportDir() (string, error) {
 		dir = filepath.Join(s.Paths.Root, dir)
 	}
 	dir = filepath.Clean(dir)
-	// Refuse obviously unsafe targets (root itself or the system drive root).
-	if dir == s.Paths.Root || dir == filepath.VolumeName(dir)+string(os.PathSeparator) {
-		return "", fmt.Errorf("导出目录不能是程序根目录或磁盘根目录")
+	if err := s.validateExportTarget(dir); err != nil {
+		return "", err
 	}
 	return dir, nil
 }
@@ -54,12 +67,17 @@ func (s *Service) exportPackage(ctx context.Context, args map[string]any) (any, 
 	if err != nil {
 		return map[string]any{"ok": false, "grade": "blocked", "reason": err.Error()}, nil
 	}
-	// Caller may override the directory explicitly; still validate it is absolute.
+	// Caller may override the directory explicitly; enforce the same root/drive
+	// safety rules as exportDir().
 	if override := strings.TrimSpace(str(args, "out_dir")); override != "" {
 		if !filepath.IsAbs(override) {
 			return map[string]any{"ok": false, "grade": "blocked", "reason": "out_dir 必须是绝对路径"}, nil
 		}
-		dir = filepath.Clean(override)
+		clean := filepath.Clean(override)
+		if err := s.validateExportTarget(clean); err != nil {
+			return map[string]any{"ok": false, "grade": "blocked", "reason": err.Error()}, nil
+		}
+		dir = clean
 	}
 
 	if err := s.Dump.Ensure(ctx); err != nil {

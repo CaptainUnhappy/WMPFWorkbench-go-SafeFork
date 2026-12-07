@@ -63,6 +63,9 @@ func (s *Service) jumpMiniProgram(ctx context.Context, args jumpArgs) (any, erro
 		}
 		evidence, _ = cdpEval(ctx, conn, buildJumpEvidenceScript())
 		for _, sess := range s.Sessions() {
+			if state, _ := sess["state"].(string); state == "closed" || state == "error" {
+				continue
+			}
 			if sess["active_appid"] == args.TargetAppID || sess["appid"] == args.TargetAppID {
 				return map[string]any{
 					"ok": true, "stage": "done", "target": args.TargetAppID,

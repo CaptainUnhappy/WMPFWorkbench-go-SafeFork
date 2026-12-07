@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -55,11 +56,26 @@ func (m *Manager) writeScripts(scripts []UserScript) error {
 	if err != nil {
 		return err
 	}
-	tmp := m.manifestPath() + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(m.manifestPath()), "userscripts.json.tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, m.manifestPath())
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	_ = tmp.Chmod(0600)
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, m.manifestPath()); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) findScript(id string) ([]UserScript, int, error) {
@@ -234,6 +250,19 @@ func (m *Manager) UserscriptReloadFor(ctx context.Context, appid string) (any, e
 	return m.reloadScripts(ctx, appid)
 }
 
+func safeSourceURLName(name string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 || r == 0x2028 || r == 0x2029 {
+			return '_'
+		}
+		return r
+	}, strings.TrimSpace(name))
+	if clean == "" {
+		return "userscript"
+	}
+	return clean
+}
+
 func (m *Manager) reloadScripts(ctx context.Context, appid string) (any, error) {
 	scripts, err := m.readScripts()
 	if err != nil {
@@ -251,7 +280,7 @@ func (m *Manager) reloadScripts(ctx context.Context, appid string) (any, error) 
 		// V8 shows injected scripts in DevTools Sources under the sourceURL
 		// name. Without it the script is anonymous and cannot be inspected by
 		// the human while the agent injects it.
-		source := "(function(){\n" + string(raw) + "\n})();\n//# sourceURL=" + script.Name + ".js"
+		source := "(function(){\n" + string(raw) + "\n})();\n//# sourceURL=" + safeSourceURLName(script.Name) + ".js"
 		id, err := m.AddScript(ctx, source)
 		if err != nil {
 			continue

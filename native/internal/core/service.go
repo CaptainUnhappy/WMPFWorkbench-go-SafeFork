@@ -106,6 +106,10 @@ func (s *Service) freshSessionRow(id string) any {
 func (s *Service) sessionWebsocket(id string) string {
 	for _, row := range s.Sessions() {
 		if sid, _ := row["session_id"].(string); sid == id {
+			state, _ := row["state"].(string)
+			if state == "closed" || state == "error" || state == "starting" {
+				return ""
+			}
 			ws, _ := row["cdp_websocket"].(string)
 			if ws != "" {
 				return ws
@@ -117,9 +121,13 @@ func (s *Service) sessionWebsocket(id string) string {
 			if port := row["cdp_port"]; port != nil {
 				switch v := port.(type) {
 				case int:
-					return fmt.Sprintf("ws://127.0.0.1:%d", v)
+					if v > 0 {
+						return fmt.Sprintf("ws://127.0.0.1:%d", v)
+					}
 				case float64:
-					return fmt.Sprintf("ws://127.0.0.1:%d", int(v))
+					if int(v) > 0 {
+						return fmt.Sprintf("ws://127.0.0.1:%d", int(v))
+					}
 				}
 			}
 			return ""
@@ -130,7 +138,7 @@ func (s *Service) sessionWebsocket(id string) string {
 
 func (s *Service) directJump(ctx context.Context, target string) error {
 	conn := s.current()
-	if conn == nil || s.session == nil {
+	if conn == nil {
 		return errors.New("CDP 未连接，无法直接跳转")
 	}
 	expr := fmt.Sprintf(`(() => new Promise(resolve => {
@@ -639,11 +647,29 @@ func New(p app.Paths) *Service {
 		// Apply the android-mode switch before the wrapper is installed, so a
 		// fresh session starts on the value the GUI checkbox / config carries.
 		svc.syncAndroidMode(ctx)
-		if svc.Dynamic != nil {
-			_, _ = svc.Dynamic.UserscriptReloadFor(ctx, appid)
-			_, _ = svc.Dynamic.CloudInstall(ctx)
-			_, _ = svc.Dynamic.WxapiCapture(ctx, map[string]any{"request": true, "storage": true, "bridge": true})
+		if svc.Dynamic == nil {
+			return
 		}
+		// Only apply scripts against the session that owns appid: if another
+		// session is currently active in multi-bridge mode, do not inject
+		// appid's scripts into the wrong mini-program.
+		if svc.current() == nil {
+			for _, row := range svc.Sessions() {
+				if row["active_appid"] == appid || row["appid"] == appid {
+					if ws, _ := row["cdp_websocket"].(string); ws != "" {
+						dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+						_, _ = svc.connect(dialCtx, ws, "")
+						cancel()
+						break
+					}
+				}
+			}
+		} else if _, activeApp := svc.activeLaunch(); activeApp != "" && activeApp != appid {
+			return
+		}
+		_, _ = svc.Dynamic.UserscriptReloadFor(ctx, appid)
+		_, _ = svc.Dynamic.CloudInstall(ctx)
+		_, _ = svc.Dynamic.WxapiCapture(ctx, map[string]any{"request": true, "storage": true, "bridge": true})
 	}
 	// Materialise the default switch (ON) once at startup so a launch that never
 	// touches the GUI, e.g. a bare MCP client, still opens applets as Android.
@@ -774,8 +800,11 @@ func (s *Service) activeLaunch() (string, string) {
 	if s.Runtime == nil {
 		return ws, ""
 	}
-	for _, row := range s.Runtime.Sessions() {
+	for _, row := range s.Sessions() {
 		if row["cdp_websocket"] == ws {
+			return str(row, "session_id"), str(row, "active_appid")
+		}
+		if port := integer(row, "cdp_port"); port > 0 && fmt.Sprintf("ws://127.0.0.1:%d", port) == ws {
 			return str(row, "session_id"), str(row, "active_appid")
 		}
 	}
@@ -791,24 +820,33 @@ func (s *Service) SelectSession(ctx context.Context, sid string) (map[string]any
 	}
 	s.mu.Lock()
 	existing := s.cdpPool[ws]
-	if existing != nil && s.reusable(ctx, existing) {
-		s.activeWS = ws
-		s.session = existing
-		s.mu.Unlock()
-		return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws, "reused": true}, nil
-	}
+	s.mu.Unlock()
 	if existing != nil {
-		// The pooled bridge is dead (for example a two-hop session whose
-		// launcher closed). Drop it so the switch reports the real state
-		// instead of silently landing on a closed connection.
-		existing.Close()
-		delete(s.cdpPool, ws)
-		if s.session == existing {
-			s.session = nil
-			s.activeWS = ""
+		if s.reusable(ctx, existing) {
+			s.mu.Lock()
+			if s.cdpPool[ws] == existing {
+				s.activeWS = ws
+				s.session = existing
+				s.mu.Unlock()
+				return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws, "reused": true}, nil
+			}
+			s.mu.Unlock()
+		} else {
+			// The pooled bridge is dead (for example a two-hop session whose
+			// launcher closed). Drop it outside the lock so other callers are
+			// never blocked on network I/O.
+			s.mu.Lock()
+			if s.cdpPool[ws] == existing {
+				delete(s.cdpPool, ws)
+			}
+			if s.session == existing {
+				s.session = nil
+				s.activeWS = ""
+			}
+			s.mu.Unlock()
+			existing.Close()
 		}
 	}
-	s.mu.Unlock()
 	res, err := s.connect(ctx, ws, "")
 	if err != nil {
 		return map[string]any{"ok": false, "session_id": sid, "cdp_websocket": ws,
@@ -1688,6 +1726,26 @@ func getJSON(ctx context.Context, base, path string, target any) error {
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(target)
 }
+func isLoopbackCDPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "ws", "wss":
+	default:
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	return strings.HasPrefix(host, "127.")
+}
+
 func (s *Service) targets(ctx context.Context, base string) (any, error) {
 	if base == "" {
 		rows := []any{}
@@ -1705,6 +1763,9 @@ func (s *Service) targets(ctx context.Context, base string) (any, error) {
 			}
 		}
 		return map[string]any{"targets": rows, "source": "owned_runtime"}, nil
+	}
+	if !isLoopbackCDPURL(base) {
+		return map[string]any{"base": base, "grade": "blocked", "error": "CDP 发现仅允许本机回环地址（127.0.0.1 / localhost / ::1）"}, nil
 	}
 	var targets, version any
 	err := getJSON(ctx, base, "/json/list", &targets)
@@ -1750,6 +1811,9 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 	if err != nil {
 		return nil, errors.New("invalid CDP base")
 	}
+	if !isLoopbackCDPURL(base) {
+		return nil, errors.New("CDP 连接仅允许本机回环地址（127.0.0.1 / localhost / ::1）")
+	}
 	var target map[string]any
 	ws := base
 	if u.Scheme == "http" || u.Scheme == "https" {
@@ -1758,7 +1822,7 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 			return map[string]any{"ok": false, "error": err.Error()}, nil
 		}
 		for _, t := range targets {
-			if v, ok := t["webSocketDebuggerUrl"].(string); ok && v != "" && strings.Contains(fmt.Sprint(t["url"], t["title"]), substr) {
+			if v, ok := t["webSocketDebuggerUrl"].(string); ok && v != "" && isLoopbackCDPURL(v) && strings.Contains(fmt.Sprint(t["url"], t["title"]), substr) {
 				target = t
 				ws = v
 				break

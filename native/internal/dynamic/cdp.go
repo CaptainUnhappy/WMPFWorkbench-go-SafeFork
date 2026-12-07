@@ -90,12 +90,16 @@ func (m *Manager) AddScript(ctx context.Context, source string) (string, error) 
 		return "", err
 	}
 	var response struct {
-		Result struct {
+		Identifier string `json:"identifier"`
+		Result     struct {
 			Identifier string `json:"identifier"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return "", err
+	}
+	if response.Identifier != "" {
+		return response.Identifier, nil
 	}
 	return response.Result.Identifier, nil
 }

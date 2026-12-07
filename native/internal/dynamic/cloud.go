@@ -96,7 +96,7 @@ func (m *Manager) CloudDelete(ctx context.Context, ids []string) (any, error) {
 	if len(ids) == 0 {
 		return map[string]any{"deleted": 0}, nil
 	}
-	expr := fmt.Sprintf("(function(){const ids=%s;const before=(window.__wmpfCloudAudit&&window.__wmpfCloudAudit.calls||[]).length;window.__wmpfCloudAudit.calls=(window.__wmpfCloudAudit.calls||[]).filter(c=>!ids.includes(c.id));return {before:before,remaining:window.__wmpfCloudAudit.calls.length};})()", jsObject(ids))
+	expr := fmt.Sprintf("(function(){const ids=%s;const a=window.__wmpfCloudAudit;if(!a||!Array.isArray(a.calls))return {before:0,remaining:0};const before=a.calls.length;a.calls=a.calls.filter(c=>!ids.includes(c.id));return {before:before,remaining:a.calls.length};})()", jsObject(ids))
 	value, err := m.Eval(ctx, expr)
 	if err != nil {
 		return nil, err

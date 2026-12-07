@@ -175,7 +175,7 @@ func (m *Manager) WxapiDelete(ctx context.Context, ids []string) (any, error) {
 	if len(ids) == 0 {
 		return map[string]any{"deleted": 0}, nil
 	}
-	expr := fmt.Sprintf("(function(){const ids=%s;const before=(window.__wmpfWxAudit&&window.__wmpfWxAudit.calls||[]).length;window.__wmpfWxAudit.calls=(window.__wmpfWxAudit.calls||[]).filter(c=>!ids.includes(c.id));return {before:before,remaining:window.__wmpfWxAudit.calls.length};})()", jsObject(ids))
+	expr := fmt.Sprintf("(function(){const ids=%s;const a=window.__wmpfWxAudit;if(!a||!Array.isArray(a.calls))return {before:0,remaining:0};const before=a.calls.length;a.calls=a.calls.filter(c=>!ids.includes(c.id));return {before:before,remaining:a.calls.length};})()", jsObject(ids))
 	value, err := m.Eval(ctx, expr)
 	if err != nil {
 		return nil, err
