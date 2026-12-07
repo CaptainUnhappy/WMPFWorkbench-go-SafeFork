@@ -827,7 +827,7 @@
         "cache_max_bytes": {
           "title": "cache_max_bytes",
           "type": "integer",
-          "description": "config 用：自动缓存的最大字节数，默认 8MB"
+          "description": "config 用：自动缓存的最大字节数，默认 16MB（超过 64KB 自动落盘到本地 bodies/ 文件，数据库只记路径）"
         },
         "cache_types": {
           "title": "cache_types",
@@ -837,10 +837,39 @@
           },
           "description": "config 用：只缓存这些 content-type 子串，空表示全部"
         },
+        "body_kind": {
+          "title": "载荷类型",
+          "type": "string",
+          "enum": [
+            "text",
+            "binary"
+          ],
+          "description": "list 用：按请求/响应载荷类型筛选（text 或 binary）"
+        },
+        "external_only": {
+          "title": "仅落盘大载荷",
+          "type": "boolean",
+          "description": "list 用：true 时只返回超过 64KB 并已外置存到本地文件的记录"
+        },
+        "min_size": {
+          "title": "最小字节数",
+          "type": "integer",
+          "description": "list 用：按载荷大小（body_size/bytes）下限筛选"
+        },
+        "head_bytes": {
+          "title": "头部预览字节",
+          "type": "integer",
+          "description": "get/body/ws 用：超长载荷首尾预览时头部显示的字节数（最大 64KB）"
+        },
+        "tail_bytes": {
+          "title": "尾部预览字节",
+          "type": "integer",
+          "description": "get/body/ws 用：超长载荷首尾预览时尾部显示的字节数（最大 64KB）"
+        },
         "include_payload": {
           "type": "boolean",
           "title": "含帧内容",
-          "description": "ws 用：是否返回帧内容（text 给文本，binary 给 hex）"
+          "description": "ws 用：是否返回帧内容（超过阈值自动展示首尾预览并给本地文件路径）"
         },
         "all": {
           "type": "boolean",

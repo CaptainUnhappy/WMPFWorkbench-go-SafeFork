@@ -105,38 +105,94 @@ func hexLines(data []byte, base int) []string {
 	return out
 }
 
-// previewBody returns head/tail hex rows for binary and a text snippet for text.
+// previewBody returns full content when data fits within head+tail bytes, or a
+// head/tail preview (head_text/tail_text for text, head_hex/tail_hex for binary).
 func previewBody(data []byte, mime string, kind string, head, tail int) map[string]any {
-	out := map[string]any{}
 	if len(data) == 0 {
+		return map[string]any{"kind": "empty", "size": 0}
+	}
+	if head < 0 {
+		head = 0
+	}
+	if tail < 0 {
+		tail = 0
+	}
+	if len(data) <= head+tail {
+		return previewHeadTail(data, nil, int64(len(data)), mime, kind, "")
+	}
+	return previewHeadTail(data[:head], data[len(data)-tail:], int64(len(data)), mime, kind, "")
+}
+
+// previewHeadTail renders a symmetric head/tail preview for both oversized text
+// and oversized binary payloads, optionally attaching the external file path.
+func previewHeadTail(headBuf, tailBuf []byte, totalSize int64, mime, kind, file string) map[string]any {
+	out := map[string]any{}
+	if totalSize == 0 || (len(headBuf) == 0 && len(tailBuf) == 0) {
 		out["kind"] = "empty"
 		out["size"] = 0
 		return out
 	}
+	if kind == "" {
+		kind = bodyKind(headBuf, mime)
+	}
 	out["kind"] = kind
-	out["size"] = len(data)
-	if magic := magicOf(data); magic != "" {
+	out["size"] = totalSize
+	if file != "" {
+		out["file"] = file
+	}
+	if magic := magicOf(headBuf); magic != "" {
 		out["magic"] = magic
 	}
-	if kind == "text" {
-		limit := 2000
-		if len(data) < limit {
-			limit = len(data)
-		}
-		out["text"] = string(data[:limit])
-		if limit < len(data) {
-			out["has_more"] = true
+	if len(tailBuf) == 0 {
+		if kind == "text" {
+			out["text"] = string(headBuf)
+		} else {
+			out["hex"] = hexLines(headBuf, 0)
 		}
 		return out
 	}
-	if len(data) <= head+tail {
-		out["hex"] = hexLines(data, 0)
-		return out
+	omitted := totalSize - int64(len(headBuf)) - int64(len(tailBuf))
+	if omitted < 0 {
+		omitted = 0
 	}
-	out["head_hex"] = hexLines(data[:head], 0)
-	out["tail_hex"] = hexLines(data[len(data)-tail:], len(data)-tail)
+	out["omitted_bytes"] = omitted
 	out["has_more"] = true
+	if kind == "text" {
+		out["head_text"] = trimValidUTF8Head(headBuf)
+		out["tail_text"] = trimValidUTF8Tail(tailBuf)
+		return out
+	}
+	out["head_hex"] = hexLines(headBuf, 0)
+	tailOffset := int(totalSize) - len(tailBuf)
+	if tailOffset < 0 {
+		tailOffset = 0
+	}
+	out["tail_hex"] = hexLines(tailBuf, tailOffset)
 	return out
+}
+
+func trimValidUTF8Head(b []byte) string {
+	for len(b) > 0 && !utf8.Valid(b) {
+		r, size := utf8.DecodeLastRune(b)
+		if r == utf8.RuneError && size == 1 {
+			b = b[:len(b)-1]
+		} else {
+			break
+		}
+	}
+	return string(b)
+}
+
+func trimValidUTF8Tail(b []byte) string {
+	for len(b) > 0 && !utf8.Valid(b) {
+		r, size := utf8.DecodeRune(b)
+		if r == utf8.RuneError && size == 1 {
+			b = b[1:]
+		} else {
+			break
+		}
+	}
+	return string(b)
 }
 
 // sliceByBytes returns a byte window plus whether more data exists.

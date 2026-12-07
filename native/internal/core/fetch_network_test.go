@@ -1,11 +1,15 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"wmpfworkbench/internal/cdp"
 	"wmpfworkbench/internal/netdb"
 )
 
@@ -316,5 +320,217 @@ func TestNetDBEnqueueDropsWhenFull(t *testing.T) {
 	}
 	if store.Dropped() == 0 {
 		t.Log("no drops observed; writer kept up (acceptable on a fast machine)")
+	}
+}
+
+func TestNetworkCollectCapturesEventsFromCDPBuffer(t *testing.T) {
+	store, err := netdb.Open(filepath.Join(t.TempDir(), "network.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	buf := cdp.NewBuffer(256, 2<<20)
+	conn := &cdp.Session{Buffer: buf}
+	buf.Append(map[string]any{
+		"method": "Network.requestWillBeSent",
+		"params": map[string]any{
+			"requestId": "req-100",
+			"type":      "XHR",
+			"request": map[string]any{
+				"url":      "https://wx.9fxw.com/recommendList",
+				"method":   "GET",
+				"headers":  map[string]any{"User-Agent": "test"},
+				"postData": "",
+			},
+		},
+	})
+	buf.Append(map[string]any{
+		"method": "Network.responseReceived",
+		"params": map[string]any{
+			"requestId": "req-100",
+			"type":      "XHR",
+			"response": map[string]any{
+				"status":     float64(200),
+				"statusText": "OK",
+				"mimeType":   "application/json",
+				"headers":    map[string]any{"content-type": "application/json"},
+			},
+		},
+	})
+	buf.Append(map[string]any{
+		"method": "Network.loadingFinished",
+		"params": map[string]any{
+			"requestId":         "req-100",
+			"encodedDataLength": float64(1234),
+		},
+	})
+
+	nt := newNetworkTool()
+	nt.session = "sess-1"
+	nt.appid = "wx9a37122ec59dd75a"
+	nt.collect(context.Background(), conn, store, "sess-1")
+	store.Flush(2 * time.Second)
+
+	if nt.lastCollectErr != "" {
+		t.Fatalf("collect reported error: %s", nt.lastCollectErr)
+	}
+	rows, total, err := store.List(context.Background(), netdb.Query{SessionID: "sess-1", AppID: "wx9a37122ec59dd75a", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(rows) != 1 || rows[0].RequestID != "req-100" || rows[0].Status != 200 {
+		t.Fatalf("expected captured request req-100, got total=%d rows=%+v", total, rows)
+	}
+}
+
+func TestNetDBExternalBodySearchFilterAndHeadTail(t *testing.T) {
+	dir := t.TempDir()
+	store, err := netdb.Open(filepath.Join(dir, "network.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Build a >64KB text response with markers at head, crossing the 64KB chunk boundary, and at tail.
+	var bigText bytes.Buffer
+	bigText.WriteString("HEAD_MARKER_ALPHA\n")
+	for bigText.Len() < 65530 {
+		bigText.WriteString("0123456789abcdef\n")
+	}
+	bigText.WriteString("BOUNDARY_NEEDLE_CROSS_CHUNK\n")
+	for bigText.Len() < 150*1024 {
+		bigText.WriteString("filler-line-content\n")
+	}
+	bigText.WriteString("TAIL_MARKER_OMEGA")
+	bigTextBytes := bigText.Bytes()
+
+	// Build a >64KB text POST body.
+	bigPost := "REQ_HEAD_" + strings.Repeat("p", 70*1024) + "_REQ_SECRET_TOKEN_TAIL"
+
+	// Build a >64KB binary payload.
+	bigBin := make([]byte, 80*1024)
+	copy(bigBin, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+	copy(bigBin[len(bigBin)-8:], []byte("END_BIN!"))
+
+	store.Enqueue(&netdb.Record{
+		RequestID: "ext:text/1", SessionID: "s1", AppID: "wxT",
+		URL: "https://api.example.com/big-json", Method: "POST", Status: 200,
+		MimeType: "application/json", StartedMS: 100, FinishedMS: 120,
+		PostData: bigPost, ReqBody: []byte(bigPost), ReqKind: "text",
+		Body: bigTextBytes, BodyKind: "text",
+	})
+	store.Enqueue(&netdb.Record{
+		RequestID: "ext-bin-2", SessionID: "s1", AppID: "wxT",
+		URL: "https://cdn.example.com/img.png", Method: "GET", Status: 200,
+		MimeType: "image/png", StartedMS: 200, FinishedMS: 210,
+		Body: bigBin, BodyKind: "binary",
+	})
+	store.Enqueue(&netdb.Record{
+		RequestID: "small-3", SessionID: "s1", AppID: "wxT",
+		URL: "https://api.example.com/small", Method: "GET", Status: 200,
+		MimeType: "application/json", StartedMS: 300, FinishedMS: 305,
+		Body: []byte(`{"small":"inline-only"}`), BodyKind: "text",
+	})
+	store.Flush(3 * time.Second)
+	ctx := context.Background()
+
+	// GetMeta must keep external payloads on disk (BLOB empty, file path recorded).
+	meta, err := store.GetMeta(ctx, "ext:text/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.BodyFile == "" || len(meta.Body) != 0 {
+		t.Fatalf("expected external response file with empty inline blob: file=%q blobLen=%d", meta.BodyFile, len(meta.Body))
+	}
+	if meta.ReqFile == "" || len(meta.ReqBody) != 0 || meta.PostData != "" {
+		t.Fatalf("expected external request file with empty inline req/post_data: file=%q blobLen=%d postLen=%d", meta.ReqFile, len(meta.ReqBody), len(meta.PostData))
+	}
+	if meta.BodySize != int64(len(bigTextBytes)) || meta.ReqSize != int64(len(bigPost)) {
+		t.Fatalf("sizes mismatch: body=%d/%d req=%d/%d", meta.BodySize, len(bigTextBytes), meta.ReqSize, len(bigPost))
+	}
+
+	// Head/tail read without loading the full file.
+	hb, tb, totalSz, fromFile, err := netdb.ReadBodyHeadTail(meta.Body, meta.BodyFile, 64, 64)
+	if err != nil || !fromFile || totalSz != int64(len(bigTextBytes)) {
+		t.Fatalf("ReadBodyHeadTail failed: fromFile=%v total=%d err=%v", fromFile, totalSz, err)
+	}
+	if !strings.HasPrefix(string(hb), "HEAD_MARKER_ALPHA") || !strings.HasSuffix(string(tb), "TAIL_MARKER_OMEGA") {
+		t.Fatalf("head/tail content wrong: head=%q tail=%q", string(hb), string(tb))
+	}
+	// Byte range read on external file.
+	chunk, _, more, err := netdb.ReadBodyRange(meta.Body, meta.BodyFile, 0, 17)
+	if err != nil || string(chunk) != "HEAD_MARKER_ALPHA" || !more {
+		t.Fatalf("ReadBodyRange wrong: chunk=%q more=%v err=%v", string(chunk), more, err)
+	}
+	// Line range read on external file.
+	line1, moreLines, err := netdb.ReadBodyLines(meta.Body, meta.BodyFile, 1, 1, false)
+	if err != nil || line1 != "HEAD_MARKER_ALPHA" || !moreLines {
+		t.Fatalf("ReadBodyLines wrong: line1=%q more=%v err=%v", line1, moreLines, err)
+	}
+
+	// Search across external response file including the 64KB chunk boundary needle!
+	hits, err := store.Search(ctx, "s1", "wxT", "BOUNDARY_NEEDLE_CROSS_CHUNK", "response", false, 10)
+	if err != nil || len(hits) != 1 || hits[0].RequestID != "ext:text/1" || hits[0].BodyFile == "" {
+		t.Fatalf("boundary search in external response failed: %+v err=%v", hits, err)
+	}
+	// Regex search across external response tail.
+	reHits, err := store.Search(ctx, "s1", "wxT", `TAIL_MARKER_(ALPHA|OMEGA)`, "response", true, 10)
+	if err != nil || len(reHits) != 1 || reHits[0].RequestID != "ext:text/1" {
+		t.Fatalf("regex search in external response failed: %+v err=%v", reHits, err)
+	}
+	// Search across external request body file.
+	reqHits, err := store.Search(ctx, "s1", "wxT", "REQ_SECRET_TOKEN_TAIL", "request", false, 10)
+	if err != nil || len(reqHits) != 1 || reqHits[0].RequestID != "ext:text/1" {
+		t.Fatalf("search in external request failed: %+v err=%v", reqHits, err)
+	}
+	// Negation + AND across inline & external files.
+	negHits, err := store.Search(ctx, "s1", "wxT", "api.example.com && !BOUNDARY_NEEDLE_CROSS_CHUNK", "all", false, 10)
+	if err != nil || len(negHits) != 1 || negHits[0].RequestID != "small-3" {
+		t.Fatalf("negated all-scope search failed: %+v err=%v", negHits, err)
+	}
+
+	// List filters: ExternalOnly, BodyKind, MinSize, URLRegex total accuracy.
+	extRows, extTotal, err := store.List(ctx, netdb.Query{SessionID: "s1", ExternalOnly: true, Limit: 10})
+	if err != nil || extTotal != 2 || len(extRows) != 2 {
+		t.Fatalf("ExternalOnly filter wrong: total=%d rows=%+v err=%v", extTotal, extRows, err)
+	}
+	binRows, binTotal, err := store.List(ctx, netdb.Query{SessionID: "s1", BodyKind: "binary", Limit: 10})
+	if err != nil || binTotal != 1 || len(binRows) != 1 || binRows[0].RequestID != "ext-bin-2" {
+		t.Fatalf("BodyKind=binary filter wrong: total=%d rows=%+v err=%v", binTotal, binRows, err)
+	}
+	reRows, reTotal, err := store.List(ctx, netdb.Query{SessionID: "s1", URLRegex: `api\.example\.com/`, Limit: 1, Offset: 1})
+	if err != nil || reTotal != 2 || len(reRows) != 1 {
+		t.Fatalf("URLRegex pagination wrong: total=%d len=%d err=%v", reTotal, len(reRows), err)
+	}
+
+	// Oversized WebSocket frame (>64KB) externalises without truncation.
+	bigWS := bytes.Repeat([]byte("W"), 80*1024)
+	if err := store.AddWSFrame(ctx, netdb.WSFrame{
+		RequestID: "ws-1", URL: "wss://api.example.com/ws",
+		Direction: "received", Opcode: 1, Payload: bigWS, TSMS: 500,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wsFrames, err := store.ListWSFrames(ctx, "ws-1", "", 10, true)
+	if err != nil || len(wsFrames) != 1 || wsFrames[0].PayloadFile == "" || wsFrames[0].Size != len(bigWS) {
+		t.Fatalf("oversized WS frame externalisation failed: %+v err=%v", wsFrames, err)
+	}
+
+	// Deleting a record must reclaim its external body file on disk.
+	bodyPath := meta.BodyFile
+	reqPath := meta.ReqFile
+	if err := store.Delete(ctx, "ext:text/1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(bodyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted record body file %q to be removed", bodyPath)
+	}
+	if _, err := os.Stat(reqPath); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted record req file %q to be removed", reqPath)
+	}
+	// Surviving WS external file must NOT be removed by orphan cleanup.
+	if _, err := os.Stat(wsFrames[0].PayloadFile); err != nil {
+		t.Fatalf("surviving WS frame file was wrongly deleted: %v", err)
 	}
 }

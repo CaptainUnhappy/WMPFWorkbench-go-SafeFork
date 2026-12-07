@@ -18,20 +18,21 @@ import (
 // Only in-flight requests are kept in memory for event merging; completed
 // history lives in SQLite so it survives restarts and queries stay fast.
 type NetworkTool struct {
-	mu       sync.Mutex
-	connKey  string
-	cursor   string
-	started  bool
-	enabled  bool
-	session  string
-	appid    string
-	active   map[string]*netdb.Record
-	bodyCh   chan string
-	bodyOnce sync.Once
-	caching  atomic.Uint64
-	policy   cachePolicy
-	wsURLs   map[string]string // webSocket requestId -> url
-	wsPending []netdb.WSFrame
+	mu             sync.Mutex
+	connKey        string
+	cursor         string
+	started        bool
+	enabled        bool
+	lastCollectErr string
+	session        string
+	appid          string
+	active         map[string]*netdb.Record
+	bodyCh         chan string
+	bodyOnce       sync.Once
+	caching        atomic.Uint64
+	policy         cachePolicy
+	wsURLs         map[string]string // webSocket requestId -> url
+	wsPending      []netdb.WSFrame
 }
 
 func newNetworkTool() *NetworkTool {
@@ -160,15 +161,22 @@ func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session, store *net
 				"Network.loadingFinished", "Network.loadingFailed",
 				"Network.webSocketCreated", "Network.webSocketFrameSent",
 				"Network.webSocketFrameReceived", "Network.webSocketClosed"},
-			Limit: 200, Since: since, WaitMS: 0, MaxBytes: 60000,
+			Limit: 200, Since: since, WaitMS: 0, MaxBytes: 40000,
 		})
-		if err != nil || len(page.Events) == 0 {
-			if err == nil {
-				n.mu.Lock()
-				n.cursor = page.NextCursor
-				n.started = true
-				n.mu.Unlock()
-			}
+		if err != nil {
+			n.mu.Lock()
+			n.lastCollectErr = err.Error()
+			n.mu.Unlock()
+			return
+		}
+		n.mu.Lock()
+		n.lastCollectErr = ""
+		n.mu.Unlock()
+		if len(page.Events) == 0 {
+			n.mu.Lock()
+			n.cursor = page.NextCursor
+			n.started = true
+			n.mu.Unlock()
 			return
 		}
 		var snapshots []*netdb.Record
@@ -265,7 +273,8 @@ func (n *NetworkTool) applyLocked(ev map[string]any, session, appid string) *net
 		rec.FinishedMS = now
 		rec.DurationMS = rec.FinishedMS - rec.StartedMS
 		delete(n.active, id)
-		if n.shouldCacheBodyFor(rec) {
+		// Caller already holds n.mu; evaluate policy directly to avoid re-locking.
+		if n.policy.allows(rec) {
 			select {
 			case n.bodyCh <- id:
 			default:
@@ -302,6 +311,9 @@ func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.
 		URLContains:    str(args, "url_contains"),
 		Method:         str(args, "method"),
 		Type:           str(args, "type"),
+		BodyKind:       str(args, "body_kind"),
+		ExternalOnly:   boolArg(args, "external_only"),
+		MinSize:        int64(integer(args, "min_size")),
 		StatusMin:      integer(args, "status_min"),
 		OnlyFailed:     boolArg(args, "only_failed"),
 		SinceMS:        int64(integer(args, "since_ms")),
@@ -331,9 +343,16 @@ func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.
 	if next > total {
 		next = total
 	}
-	return map[string]any{"ok": true, "total": total, "offset": q.Offset, "limit": q.Limit,
+	out := map[string]any{"ok": true, "total": total, "offset": q.Offset, "limit": q.Limit,
 		"next_offset": next, "items": items, "dropped": store.Dropped(), "written": store.Written(),
-		"storage": "sqlite", "note": "记录持久化在 data/desktop/network.db；dropped 为写入队列满时丢弃的数量"}, nil
+		"storage": "sqlite+files", "inline_limit_bytes": netdb.MaxInlineBody,
+		"note": "元信息持久化在 data/desktop/network.db，超过 64KB 的文本/二进制载荷自动存本地 data/desktop/bodies/ 并在库内只记文件路径"}
+	n.mu.Lock()
+	if n.lastCollectErr != "" {
+		out["collect_error"] = n.lastCollectErr
+	}
+	n.mu.Unlock()
+	return out, nil
 }
 
 func (n *NetworkTool) get(ctx context.Context, svc *Service, store *netdb.Store, args map[string]any) (any, error) {
@@ -346,13 +365,13 @@ func (n *NetworkTool) get(ctx context.Context, svc *Service, store *netdb.Store,
 		n.collect(ctx, conn, store, n.session)
 	}
 	store.Flush(2 * time.Second)
-	rec, err := store.Get(ctx, id)
+	rec, err := store.GetMeta(ctx, id)
 	if err != nil {
 		return map[string]any{"ok": false, "error": "未找到该 request_id: " + err.Error()}, nil
 	}
 	out := map[string]any{"ok": true, "request": recordDetail(rec)}
 	includeBody := boolArg(args, "include_body")
-	if includeBody && len(rec.Body) == 0 {
+	if includeBody && len(rec.Body) == 0 && rec.BodyFile == "" {
 		if body, isBase64, err := n.fetchResponseBodyRaw(ctx, svc, id); err == nil {
 			rec.Body = body
 			rec.BodyKind = bodyKind(body, rec.MimeType)
@@ -360,21 +379,55 @@ func (n *NetworkTool) get(ctx context.Context, svc *Service, store *netdb.Store,
 				rec.BodyKind = "binary"
 			}
 			rec.BodySize = int64(len(rec.Body))
-			store.Enqueue(rec) // cache the body in SQLite for later searches
+			store.Enqueue(rec) // cache (and externalise if >64KB) for later searches
+			store.Flush(2 * time.Second)
+			if refreshed, rerr := store.GetMeta(ctx, id); rerr == nil {
+				rec = refreshed
+				out["request"] = recordDetail(rec)
+			}
 		} else {
 			out["response_body_error"] = err.Error()
 		}
 	}
 	if includeBody {
-		out["response_body"] = previewBody(rec.Body, rec.MimeType, rec.BodyKind, 256, 256)
-	}
-	if boolArg(args, "include_post_data") && rec.PostData == "" {
-		if data, err := n.fetchPostData(ctx, svc, id); err == nil {
-			rec.PostData = data
-			store.Enqueue(rec)
-			out["post_data"] = data
+		headBytes, tailBytes := previewWindowArgs(args, rec.BodyKind, 512, 256)
+		hb, tb, total, _, rerr := netdb.ReadBodyHeadTail(rec.Body, rec.BodyFile, headBytes, tailBytes)
+		if rerr != nil {
+			out["response_body_error"] = rerr.Error()
 		} else {
-			out["post_data_error"] = err.Error()
+			out["response_body"] = previewHeadTail(hb, tb, total, rec.MimeType, rec.BodyKind, rec.BodyFile)
+		}
+	}
+	if boolArg(args, "include_post_data") {
+		if len(rec.ReqBody) == 0 && rec.ReqFile == "" && rec.PostData == "" {
+			if data, err := n.fetchPostData(ctx, svc, id); err == nil && data != "" {
+				rec.PostData = data
+				rec.ReqBody = []byte(data)
+				rec.ReqKind = bodyKind(rec.ReqBody, firstHeader(rec.RequestHeaders, "content-type"))
+				rec.ReqSize = int64(len(rec.ReqBody))
+				store.Enqueue(rec)
+				store.Flush(2 * time.Second)
+				if refreshed, rerr := store.GetMeta(ctx, id); rerr == nil {
+					rec = refreshed
+					out["request"] = recordDetail(rec)
+				}
+			} else if err != nil {
+				out["post_data_error"] = err.Error()
+			}
+		}
+		inlineReq := rec.ReqBody
+		if len(inlineReq) == 0 && rec.PostData != "" {
+			inlineReq = []byte(rec.PostData)
+		}
+		if len(inlineReq) > 0 || rec.ReqFile != "" {
+			reqMime := firstHeader(rec.RequestHeaders, "content-type")
+			headBytes, tailBytes := previewWindowArgs(args, rec.ReqKind, 512, 256)
+			hb, tb, total, _, rerr := netdb.ReadBodyHeadTail(inlineReq, rec.ReqFile, headBytes, tailBytes)
+			if rerr != nil {
+				out["post_data_error"] = rerr.Error()
+			} else {
+				out["post_data"] = previewHeadTail(hb, tb, total, reqMime, rec.ReqKind, rec.ReqFile)
+			}
 		}
 	}
 	return out, nil
@@ -414,7 +467,7 @@ func (n *NetworkTool) search(ctx context.Context, svc *Service, store *netdb.Sto
 	}
 	return map[string]any{"ok": true, "count": len(items), "scope": scope,
 		"regex": boolArg(args, "regex"), "items": items,
-		"note": "response 搜索只覆盖已缓存响应体的请求；用 get?include_body=true 先缓存"}, nil
+		"note": "支持库内内联与本地落盘大文件（data/desktop/bodies/）的流式全文/正则检索；未缓存响应可先用 get?include_body=true 拉取"}, nil
 }
 
 // cachePolicy controls background response body capture.
@@ -443,8 +496,10 @@ func (p cachePolicy) allows(rec *netdb.Record) bool {
 	return false
 }
 
+const maxCaptureBodyBytes = 64 << 20 // 64MB hard memory safety cap; >64KB goes to file
+
 func defaultCachePolicy() cachePolicy {
-	return cachePolicy{enabled: true, maxBytes: 8 * 1024 * 1024}
+	return cachePolicy{enabled: true, maxBytes: 16 * 1024 * 1024}
 }
 
 // bodyWorker caches response bodies in the background with bounded concurrency.
@@ -459,16 +514,16 @@ func (n *NetworkTool) bodyWorker(svc *Service, store *netdb.Store) {
 			defer func() { <-sem }()
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
-			rec, err := store.Get(ctx, id)
-			if err != nil || len(rec.Body) > 0 {
+			rec, err := store.GetMeta(ctx, id)
+			if err != nil || len(rec.Body) > 0 || rec.BodyFile != "" {
 				return
 			}
 			body, isBase64, err := n.fetchResponseBodyRaw(ctx, svc, id)
 			if err != nil {
 				return
 			}
-			if len(body) > 8*1024*1024 {
-				body = body[:8*1024*1024]
+			if len(body) > maxCaptureBodyBytes {
+				body = body[:maxCaptureBodyBytes]
 				rec.BodyTruncated = true
 			}
 			rec.Body = body
@@ -502,7 +557,8 @@ func (n *NetworkTool) fetchResponseBodyRaw(ctx context.Context, svc *Service, id
 }
 
 // body returns a byte range, a line range, or a head/tail preview of one side
-// of a request. Binary payloads are rendered as hex so nothing is hidden.
+// of a request. Externalised payloads are read via ReadAt/streaming without
+// loading multi-megabyte files into memory.
 func (n *NetworkTool) body(ctx context.Context, svc *Service, store *netdb.Store, args map[string]any) (any, error) {
 	id := strings.TrimSpace(str(args, "request_id"))
 	if id == "" {
@@ -519,43 +575,88 @@ func (n *NetworkTool) body(ctx context.Context, svc *Service, store *netdb.Store
 		n.collect(ctx, conn, store, n.session)
 	}
 	store.Flush(2 * time.Second)
-	rec, err := store.Get(ctx, id)
+	rec, err := store.GetMeta(ctx, id)
 	if err != nil {
 		return map[string]any{"ok": false, "error": "未找到该 request_id: " + err.Error()}, nil
 	}
-	data := rec.Body
+	inline := rec.Body
+	file := rec.BodyFile
 	mime := rec.MimeType
 	kind := rec.BodyKind
+	size := rec.BodySize
 	truncated := rec.BodyTruncated
 	if side == "request" {
-		data = rec.ReqBody
+		inline = rec.ReqBody
+		if len(inline) == 0 && rec.PostData != "" {
+			inline = []byte(rec.PostData)
+		}
+		file = rec.ReqFile
 		mime = firstHeader(rec.RequestHeaders, "content-type")
 		kind = rec.ReqKind
+		size = rec.ReqSize
 		truncated = rec.ReqTruncated
 	}
-	// Fetch lazily when this side was not cached yet.
-	if len(data) == 0 {
+	// Fetch lazily when this side was not cached yet, and persist so >64KB goes to file.
+	if len(inline) == 0 && file == "" {
 		if side == "response" {
-			if raw, ferr := n.fetchResponseBody(ctx, svc, id); ferr == nil {
-				data = []byte(raw)
+			if raw, isBase64, ferr := n.fetchResponseBodyRaw(ctx, svc, id); ferr == nil && len(raw) > 0 {
+				rec.Body = raw
+				rec.BodyKind = bodyKind(raw, rec.MimeType)
+				if isBase64 && rec.BodyKind == "text" {
+					rec.BodyKind = "binary"
+				}
+				rec.BodySize = int64(len(raw))
+				store.Enqueue(rec)
+				store.Flush(2 * time.Second)
+				if refreshed, rerr := store.GetMeta(ctx, id); rerr == nil {
+					rec = refreshed
+					inline, file, kind, size = rec.Body, rec.BodyFile, rec.BodyKind, rec.BodySize
+				} else {
+					inline, kind, size = raw, rec.BodyKind, rec.BodySize
+				}
 			}
-		} else if rec.PostData != "" {
-			data = []byte(rec.PostData)
+		} else if data, ferr := n.fetchPostData(ctx, svc, id); ferr == nil && data != "" {
+			rec.PostData = data
+			rec.ReqBody = []byte(data)
+			rec.ReqKind = bodyKind(rec.ReqBody, mime)
+			rec.ReqSize = int64(len(rec.ReqBody))
+			store.Enqueue(rec)
+			store.Flush(2 * time.Second)
+			if refreshed, rerr := store.GetMeta(ctx, id); rerr == nil {
+				rec = refreshed
+				inline, file, kind, size = rec.ReqBody, rec.ReqFile, rec.ReqKind, rec.ReqSize
+			} else {
+				inline, kind, size = rec.ReqBody, rec.ReqKind, rec.ReqSize
+			}
 		}
 	}
-	if len(data) == 0 {
+	if len(inline) == 0 && file == "" {
 		return map[string]any{"ok": false, "error": "该侧没有可用的 body（未响应、未缓存或运行时已释放）",
 			"request_id": id, "side": side, "truncated": truncated}, nil
 	}
+
+	// Probe leading bytes cheaply if kind/magic is unknown.
+	probeHead, _, probedTotal, _, perr := netdb.ReadBodyHeadTail(inline, file, 1024, 0)
+	if perr != nil {
+		return map[string]any{"ok": false, "error": "读取本地载荷文件失败: " + perr.Error(),
+			"request_id": id, "side": side, "file": file}, nil
+	}
+	if probedTotal > 0 {
+		size = probedTotal
+	}
 	if kind == "" {
-		kind = bodyKind(data, mime)
+		kind = bodyKind(probeHead, mime)
 	}
 	out := map[string]any{"ok": true, "request_id": id, "side": side, "kind": kind,
-		"size": len(data), "truncated": truncated}
+		"size": size, "truncated": truncated}
+	if file != "" {
+		out["file"] = file
+		out["external"] = true
+	}
 	if mime != "" {
 		out["content_type"] = mime
 	}
-	if magic := magicOf(data); magic != "" {
+	if magic := magicOf(probeHead); magic != "" {
 		out["magic"] = magic
 	}
 
@@ -564,7 +665,7 @@ func (n *NetworkTool) body(ctx context.Context, svc *Service, store *netdb.Store
 		start := intValue(lines[0])
 		end := intValue(lines[1])
 		pretty := boolArg(args, "pretty")
-		text, hasMore, err := sliceByLines(data, start, end, pretty)
+		text, hasMore, err := netdb.ReadBodyLines(inline, file, start, end, pretty)
 		if err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}, nil
 		}
@@ -582,7 +683,11 @@ func (n *NetworkTool) body(ctx context.Context, svc *Service, store *netdb.Store
 		if length < 1 || length > 1024*1024 {
 			length = 4096
 		}
-		chunk, hasMore := sliceByBytes(data, offset, length)
+		chunk, totalSize, hasMore, rerr := netdb.ReadBodyRange(inline, file, int64(offset), int64(length))
+		if rerr != nil {
+			return map[string]any{"ok": false, "error": "读取字节范围失败: " + rerr.Error()}, nil
+		}
+		out["size"] = totalSize
 		out["offset"] = offset
 		out["length"] = len(chunk)
 		out["has_more"] = hasMore
@@ -594,11 +699,32 @@ func (n *NetworkTool) body(ctx context.Context, svc *Service, store *netdb.Store
 		return out, nil
 	}
 
-	// Default: head/tail preview.
-	for k, v := range previewBody(data, mime, kind, 128, 128) {
+	// Default: symmetric head/tail preview for both oversized text and binary.
+	headBytes, tailBytes := previewWindowArgs(args, kind, 1024, 128)
+	hb, tb, totalSize, _, rerr := netdb.ReadBodyHeadTail(inline, file, headBytes, tailBytes)
+	if rerr != nil {
+		return map[string]any{"ok": false, "error": "读取首尾预览失败: " + rerr.Error()}, nil
+	}
+	for k, v := range previewHeadTail(hb, tb, totalSize, mime, kind, file) {
 		out[k] = v
 	}
 	return out, nil
+}
+
+func previewWindowArgs(args map[string]any, kind string, defaultText, defaultBinary int) (int, int) {
+	def := defaultBinary
+	if kind == "" || kind == "text" {
+		def = defaultText
+	}
+	head := integer(args, "head_bytes")
+	tail := integer(args, "tail_bytes")
+	if head <= 0 || head > 64*1024 {
+		head = def
+	}
+	if tail <= 0 || tail > 64*1024 {
+		tail = def
+	}
+	return head, tail
 }
 
 // firstHeader looks up a header value from the stored JSON header map.
@@ -757,17 +883,33 @@ func (n *NetworkTool) ws(ctx context.Context, svc *Service, store *netdb.Store, 
 	for _, f := range frames {
 		row := map[string]any{"request_id": f.RequestID, "url": f.URL,
 			"direction": f.Direction, "opcode": f.Opcode, "size": f.Size, "ts_ms": f.TSMS}
+		if f.PayloadFile != "" {
+			row["payload_file"] = f.PayloadFile
+			row["external"] = true
+		}
 		if includePayload {
+			kind := "binary"
 			if isTextPayload(f.Opcode) {
-				row["payload"] = string(f.Payload)
+				kind = "text"
+			}
+			headBytes, tailBytes := previewWindowArgs(args, kind, 512, 128)
+			hb, tb, totalSize, _, rerr := netdb.ReadBodyHeadTail(f.Payload, f.PayloadFile, headBytes, tailBytes)
+			if rerr != nil {
+				row["payload_error"] = rerr.Error()
+			} else if len(tb) == 0 {
+				if kind == "text" {
+					row["payload"] = string(hb)
+				} else {
+					row["payload_hex"] = hexLines(hb, 0)
+				}
 			} else {
-				row["payload_hex"] = hexLines(f.Payload, 0)
+				row["payload_preview"] = previewHeadTail(hb, tb, totalSize, "", kind, f.PayloadFile)
 			}
 		}
 		items = append(items, row)
 	}
 	return map[string]any{"ok": true, "count": len(items), "frames": items,
-		"note": "opcode 1=text，2=binary；binary 未 include_payload 时只给大小"}, nil
+		"note": "opcode 1=text，2=binary；超过 64KB 的帧自动存本地并在 include_payload=true 时只展示首尾预览"}, nil
 }
 
 // isTextPayload reports whether the frame opcode carries UTF-8 text.
@@ -823,6 +965,18 @@ func recordSummary(r *netdb.Record) map[string]any {
 	if r.StartedMS > 0 {
 		row["started_ms"] = r.StartedMS
 	}
+	if r.BodyKind != "" {
+		row["body_kind"] = r.BodyKind
+	}
+	if r.BodySize > 0 {
+		row["body_size"] = r.BodySize
+	}
+	if r.BodyFile != "" {
+		row["body_file"] = r.BodyFile
+	}
+	if r.ReqFile != "" {
+		row["req_file"] = r.ReqFile
+	}
 	if r.Intercepted {
 		row["intercepted"] = true
 	}
@@ -849,19 +1003,24 @@ func recordDetail(r *netdb.Record) map[string]any {
 	if r.ErrorText != "" {
 		out["error"] = r.ErrorText
 	}
-	// Symmetric body metadata so callers can see both sides without fetching.
-	out["request_body"] = bodyMeta(r.ReqKind, r.ReqSize, r.ReqTruncated, r.ReqFile != "")
-	out["response_body"] = bodyMeta(r.BodyKind, r.BodySize, r.BodyTruncated, r.BodyFile != "")
+	// Symmetric body metadata so callers can see both sides and any external
+	// file path without fetching the payload.
+	out["request_body"] = bodyMeta(r.ReqKind, r.ReqSize, r.ReqTruncated, r.ReqFile)
+	out["response_body"] = bodyMeta(r.BodyKind, r.BodySize, r.BodyTruncated, r.BodyFile)
 	out["redirect_index"] = r.RedirectIndex
 	return out
 }
 
-func bodyMeta(kind string, size int64, truncated, external bool) map[string]any {
-	if kind == "" && size == 0 {
+func bodyMeta(kind string, size int64, truncated bool, file string) map[string]any {
+	if kind == "" && size == 0 && file == "" {
 		return map[string]any{"kind": "none"}
 	}
 	if kind == "" {
 		kind = "unknown"
 	}
-	return map[string]any{"kind": kind, "size": size, "truncated": truncated, "external": external}
+	meta := map[string]any{"kind": kind, "size": size, "truncated": truncated, "external": file != ""}
+	if file != "" {
+		meta["file"] = file
+	}
+	return meta
 }

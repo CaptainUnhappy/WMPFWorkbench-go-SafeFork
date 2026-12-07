@@ -57,6 +57,28 @@ func TestHexLinesAndPreview(t *testing.T) {
 	if _, ok := pb["head_hex"]; !ok {
 		t.Fatalf("expected head_hex for large binary: %v", pb)
 	}
+	if _, ok := pb["tail_hex"]; !ok {
+		t.Fatalf("expected tail_hex for large binary: %v", pb)
+	}
+	if pb["omitted_bytes"] != int64(2) {
+		t.Fatalf("expected omitted_bytes=2, got %v", pb["omitted_bytes"])
+	}
+
+	// Oversized UTF-8 text must return head_text + tail_text + omitted_bytes without splitting runes.
+	longText := "头部中文START-" + strings.Repeat("中", 120) + "-END尾部中文"
+	pt := previewBody([]byte(longText), "application/json", "text", 20, 20)
+	if pt["has_more"] != true {
+		t.Fatalf("expected has_more=true for long text: %v", pt)
+	}
+	if !strings.HasPrefix(pt["head_text"].(string), "头部") {
+		t.Fatalf("head_text wrong: %q", pt["head_text"])
+	}
+	if !strings.HasSuffix(pt["tail_text"].(string), "尾部中文") {
+		t.Fatalf("tail_text wrong: %q", pt["tail_text"])
+	}
+	if _, hasFull := pt["text"]; hasFull {
+		t.Fatalf("oversized text preview should not include full text: %v", pt)
+	}
 }
 
 func TestSliceByBytesAndLines(t *testing.T) {

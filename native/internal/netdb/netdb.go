@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -103,14 +104,15 @@ CREATE INDEX IF NOT EXISTS idx_req_url     ON requests(session_id, url);
 CREATE INDEX IF NOT EXISTS idx_req_status  ON requests(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_req_method  ON requests(session_id, method);
 CREATE TABLE IF NOT EXISTS ws_frames (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  request_id TEXT,
-  url        TEXT,
-  direction  TEXT,
-  opcode     INTEGER,
-  size       INTEGER,
-  payload    BLOB,
-  ts_ms      INTEGER
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id   TEXT,
+  url          TEXT,
+  direction    TEXT,
+  opcode       INTEGER,
+  size         INTEGER,
+  payload      BLOB,
+  payload_file TEXT DEFAULT '',
+  ts_ms        INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_ws_req ON ws_frames(request_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_ws_url ON ws_frames(url, ts_ms);
@@ -140,6 +142,7 @@ type Store struct {
 
 	dropped atomic.Uint64
 	written atomic.Uint64
+	wsSeq   atomic.Uint64
 }
 
 // Open creates the database and starts the batching writer.
@@ -178,6 +181,7 @@ func Open(path string) (*Store, error) {
 		"ALTER TABLE requests ADD COLUMN body_file TEXT",
 		"ALTER TABLE requests ADD COLUMN redirect_index INTEGER DEFAULT 0",
 		"ALTER TABLE requests ADD COLUMN intercepted INTEGER DEFAULT 0",
+		"ALTER TABLE ws_frames ADD COLUMN payload_file TEXT DEFAULT ''",
 	} {
 		_, _ = write.ExecContext(ctx, ddl)
 	}
@@ -331,8 +335,41 @@ func merge(pending map[string]*Record, r *Record) {
 	if r.ResponseHeaders != "" {
 		existing.ResponseHeaders = r.ResponseHeaders
 	}
+	if len(r.ReqBody) > 0 {
+		existing.ReqBody = r.ReqBody
+	}
+	if r.ReqKind != "" {
+		existing.ReqKind = r.ReqKind
+	}
+	if r.ReqSize > 0 {
+		existing.ReqSize = r.ReqSize
+	}
+	if r.ReqTruncated {
+		existing.ReqTruncated = true
+	}
+	if r.ReqFile != "" {
+		existing.ReqFile = r.ReqFile
+	}
 	if len(r.Body) > 0 {
 		existing.Body = r.Body
+	}
+	if r.BodyKind != "" {
+		existing.BodyKind = r.BodyKind
+	}
+	if r.BodySize > 0 {
+		existing.BodySize = r.BodySize
+	}
+	if r.BodyTruncated {
+		existing.BodyTruncated = true
+	}
+	if r.BodyFile != "" {
+		existing.BodyFile = r.BodyFile
+	}
+	if r.RedirectIndex > existing.RedirectIndex {
+		existing.RedirectIndex = r.RedirectIndex
+	}
+	if r.Intercepted {
+		existing.Intercepted = true
 	}
 	existing.DurationMS = existing.FinishedMS - existing.StartedMS
 	if existing.DurationMS < 0 {
@@ -351,13 +388,31 @@ type preparedBody struct {
 func (s *Store) flush(pending map[string]*Record) {
 	// Externalise large payloads BEFORE opening the transaction: writing a
 	// multi-megabyte file while holding the write lock would stall every other
-	// queued record.
+	// queued record. Oversized PostData is routed through the same req_file
+	// path so SQLite never stores giant text columns inline either.
 	prepared := make(map[string][2]preparedBody, len(pending))
+	postDataOut := make(map[string]string, len(pending))
 	for id, r := range pending {
-		prepared[id] = [2]preparedBody{
-			prepareBodyValue(r.RequestID, "req", r.ReqBody, r.ReqTruncated, s.bodiesDir),
-			prepareBodyValue(r.RequestID, "resp", r.Body, r.BodyTruncated, s.bodiesDir),
+		reqRaw := r.ReqBody
+		pd := r.PostData
+		if len(pd) > MaxInlineBody {
+			if len(reqRaw) == 0 {
+				reqRaw = []byte(pd)
+			}
+			pd = ""
 		}
+		postDataOut[id] = pd
+		reqPB := prepareBodyValue(r.RequestID, "req", reqRaw, r.ReqTruncated, s.bodiesDir)
+		if reqPB.file == "" && len(reqPB.blob) == 0 && r.ReqFile != "" {
+			reqPB.file = r.ReqFile
+			reqPB.size = r.ReqSize
+		}
+		respPB := prepareBodyValue(r.RequestID, "resp", r.Body, r.BodyTruncated, s.bodiesDir)
+		if respPB.file == "" && len(respPB.blob) == 0 && r.BodyFile != "" {
+			respPB.file = r.BodyFile
+			respPB.size = r.BodySize
+		}
+		prepared[id] = [2]preparedBody{reqPB, respPB}
 	}
 	tx, err := s.write.Begin()
 	if err != nil {
@@ -372,18 +427,34 @@ func (s *Store) flush(pending map[string]*Record) {
 		body_kind, body_size, body_truncated, body_file, redirect_index, intercepted
 	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(request_id) DO UPDATE SET
-		appid=excluded.appid,
-		url=excluded.url, method=excluded.method, resource_type=excluded.resource_type,
-		status=excluded.status, status_text=excluded.status_text, mime_type=excluded.mime_type,
-		started_ms=excluded.started_ms, finished_ms=excluded.finished_ms,
-		duration_ms=excluded.duration_ms, bytes=excluded.bytes, failed=excluded.failed,
-		error_text=excluded.error_text, post_data=excluded.post_data,
-		request_headers=excluded.request_headers, response_headers=excluded.response_headers,
-		body=excluded.body, req_body=excluded.req_body, req_kind=excluded.req_kind,
-		req_size=excluded.req_size, req_truncated=excluded.req_truncated, req_file=excluded.req_file,
-		body_kind=excluded.body_kind, body_size=excluded.body_size,
-		body_truncated=excluded.body_truncated, body_file=excluded.body_file,
-		redirect_index=excluded.redirect_index, intercepted=excluded.intercepted`)
+		appid=CASE WHEN excluded.appid <> '' THEN excluded.appid ELSE requests.appid END,
+		url=CASE WHEN excluded.url <> '' THEN excluded.url ELSE requests.url END,
+		method=CASE WHEN excluded.method <> '' THEN excluded.method ELSE requests.method END,
+		resource_type=CASE WHEN excluded.resource_type <> '' THEN excluded.resource_type ELSE requests.resource_type END,
+		status=CASE WHEN excluded.status <> 0 THEN excluded.status ELSE requests.status END,
+		status_text=CASE WHEN excluded.status_text <> '' THEN excluded.status_text ELSE requests.status_text END,
+		mime_type=CASE WHEN excluded.mime_type <> '' THEN excluded.mime_type ELSE requests.mime_type END,
+		started_ms=CASE WHEN excluded.started_ms <> 0 THEN excluded.started_ms ELSE requests.started_ms END,
+		finished_ms=CASE WHEN excluded.finished_ms <> 0 THEN excluded.finished_ms ELSE requests.finished_ms END,
+		duration_ms=CASE WHEN excluded.duration_ms <> 0 THEN excluded.duration_ms ELSE requests.duration_ms END,
+		bytes=CASE WHEN excluded.bytes <> 0 THEN excluded.bytes ELSE requests.bytes END,
+		failed=MAX(requests.failed, excluded.failed),
+		error_text=CASE WHEN excluded.error_text <> '' THEN excluded.error_text ELSE requests.error_text END,
+		post_data=CASE WHEN excluded.post_data <> '' THEN excluded.post_data WHEN excluded.req_file <> '' THEN '' ELSE requests.post_data END,
+		request_headers=CASE WHEN excluded.request_headers <> '' THEN excluded.request_headers ELSE requests.request_headers END,
+		response_headers=CASE WHEN excluded.response_headers <> '' THEN excluded.response_headers ELSE requests.response_headers END,
+		body=CASE WHEN excluded.body IS NOT NULL OR excluded.body_file <> '' THEN excluded.body ELSE requests.body END,
+		req_body=CASE WHEN excluded.req_body IS NOT NULL OR excluded.req_file <> '' THEN excluded.req_body ELSE requests.req_body END,
+		req_kind=CASE WHEN excluded.req_kind <> '' THEN excluded.req_kind ELSE requests.req_kind END,
+		req_size=CASE WHEN excluded.req_size <> 0 THEN excluded.req_size ELSE requests.req_size END,
+		req_truncated=CASE WHEN excluded.req_body IS NOT NULL OR excluded.req_file <> '' THEN excluded.req_truncated ELSE requests.req_truncated END,
+		req_file=CASE WHEN excluded.req_body IS NOT NULL OR excluded.req_file <> '' THEN excluded.req_file ELSE requests.req_file END,
+		body_kind=CASE WHEN excluded.body_kind <> '' THEN excluded.body_kind ELSE requests.body_kind END,
+		body_size=CASE WHEN excluded.body_size <> 0 THEN excluded.body_size ELSE requests.body_size END,
+		body_truncated=CASE WHEN excluded.body IS NOT NULL OR excluded.body_file <> '' THEN excluded.body_truncated ELSE requests.body_truncated END,
+		body_file=CASE WHEN excluded.body IS NOT NULL OR excluded.body_file <> '' THEN excluded.body_file ELSE requests.body_file END,
+		redirect_index=MAX(requests.redirect_index, excluded.redirect_index),
+		intercepted=MAX(requests.intercepted, excluded.intercepted)`)
 	if err != nil {
 		_ = tx.Rollback()
 		s.dropped.Add(uint64(len(pending)))
@@ -397,7 +468,7 @@ func (s *Store) flush(pending map[string]*Record) {
 		if _, err := stmt.Exec(
 			r.RequestID, r.SessionID, r.AppID, r.URL, r.Method, r.ResourceType, r.Status, r.StatusText,
 			r.MimeType, r.StartedMS, r.FinishedMS, r.DurationMS, r.Bytes, boolInt(r.Failed),
-			r.ErrorText, r.PostData, r.RequestHeaders, r.ResponseHeaders, respBlob,
+			r.ErrorText, postDataOut[r.RequestID], r.RequestHeaders, r.ResponseHeaders, respBlob,
 			reqBlob, r.ReqKind, reqSize, boolInt(reqTrunc), reqFile,
 			r.BodyKind, respSize, boolInt(respTrunc), respFile, r.RedirectIndex, boolInt(r.Intercepted),
 		); err != nil {
@@ -413,26 +484,22 @@ func (s *Store) flush(pending map[string]*Record) {
 	s.written.Add(uint64(count))
 }
 
-// maxInlineBody keeps large payloads out of the BLOB column; they go to files
-// under bodiesDir so SQLite pages stay compact.
-const maxInlineBody = 2 << 20 // 2MB
-
-// prepareBody decides between an inline BLOB and an external file.
+// prepareBodyValue decides between an inline BLOB and an external file using
+// MaxInlineBody for both text and binary payloads.
 func prepareBodyValue(id, side string, data []byte, truncated bool, bodiesDir string) preparedBody {
 	if len(data) == 0 {
 		return preparedBody{truncated: truncated}
 	}
 	size := int64(len(data))
-	if len(data) <= maxInlineBody {
+	if len(data) <= MaxInlineBody {
 		return preparedBody{blob: data, size: size, truncated: truncated}
 	}
 	if bodiesDir == "" {
-		// No body directory: keep the head so the record is still useful.
-		return preparedBody{blob: data[:maxInlineBody], size: size, truncated: true}
+		return preparedBody{blob: data[:MaxInlineBody], size: size, truncated: true}
 	}
-	path := filepath.Join(bodiesDir, id+"."+side)
+	path := filepath.Join(bodiesDir, safeBodyFilename(id, side))
 	if err := writeFileAtomic(path, data); err != nil {
-		return preparedBody{blob: data[:maxInlineBody], size: size, truncated: true}
+		return preparedBody{blob: data[:MaxInlineBody], size: size, truncated: true}
 	}
 	return preparedBody{file: path, size: size, truncated: truncated}
 }
@@ -507,6 +574,9 @@ type Query struct {
 	URLContains    string
 	Method         string
 	Type           string
+	BodyKind       string
+	ExternalOnly   bool
+	MinSize        int64
 	StatusMin      int
 	OnlyFailed     bool
 	SinceMS        int64
@@ -543,6 +613,17 @@ func (s *Store) List(ctx context.Context, q Query) ([]Record, int, error) {
 		where = append(where, "resource_type = ?")
 		args = append(args, q.Type)
 	}
+	if q.BodyKind != "" {
+		where = append(where, "(body_kind = ? OR req_kind = ?)")
+		args = append(args, strings.ToLower(q.BodyKind), strings.ToLower(q.BodyKind))
+	}
+	if q.ExternalOnly {
+		where = append(where, "(body_file <> '' OR req_file <> '')")
+	}
+	if q.MinSize > 0 {
+		where = append(where, "(CASE WHEN body_size > 0 THEN body_size ELSE bytes END) >= ?")
+		args = append(args, q.MinSize)
+	}
 	if q.StatusMin > 0 {
 		where = append(where, "status >= ?")
 		args = append(args, q.StatusMin)
@@ -559,8 +640,6 @@ func (s *Store) List(ctx context.Context, q Query) ([]Record, int, error) {
 		args = append(args, q.UntilMS)
 	}
 	if q.HeaderContains != "" {
-		// Header names and values live in the JSON column; LIKE narrows the
-		// set and the exact header match happens in Go afterwards.
 		where = append(where, "request_headers LIKE ?")
 		args = append(args, "%"+q.HeaderContains+"%")
 	}
@@ -568,13 +647,51 @@ func (s *Store) List(ctx context.Context, q Query) ([]Record, int, error) {
 		where = append(where, "intercepted = 1")
 	}
 	clause := strings.Join(where, " AND ")
+	order := orderClause(q.SortBy, q.Desc)
+
+	// Regex filtering cannot be evaluated in SQLite; scan matching summary rows
+	// first so total and offset/limit pagination stay accurate.
+	if q.URLRegex != "" {
+		re, err := regexp.Compile(q.URLRegex)
+		if err != nil {
+			return nil, 0, err
+		}
+		rows, err := s.read.QueryContext(ctx,
+			"SELECT "+summaryColumns+" FROM requests WHERE "+clause+" "+order, args...)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer rows.Close()
+		all, err := scanSummary(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		matched := make([]Record, 0, len(all))
+		for _, r := range all {
+			if re.MatchString(r.URL) {
+				matched = append(matched, r)
+			}
+		}
+		total := len(matched)
+		start := q.Offset
+		if start < 0 {
+			start = 0
+		}
+		if start >= total {
+			return []Record{}, total, nil
+		}
+		end := total
+		if q.Limit > 0 && start+q.Limit < end {
+			end = start + q.Limit
+		}
+		return matched[start:end], total, nil
+	}
 
 	var total int
 	if err := s.read.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM requests WHERE "+clause, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	order := orderClause(q.SortBy, q.Desc)
 	query := "SELECT " + summaryColumns + " FROM requests WHERE " + clause + " " + order + " LIMIT ? OFFSET ?"
 	args = append(args, q.Limit, q.Offset)
 	rows, err := s.read.QueryContext(ctx, query, args...)
@@ -585,19 +702,6 @@ func (s *Store) List(ctx context.Context, q Query) ([]Record, int, error) {
 	out, err := scanSummary(rows)
 	if err != nil {
 		return nil, 0, err
-	}
-	// Regex is applied after SQL narrows the set: SQLite has no regex operator.
-	if q.URLRegex != "" {
-		re, err := regexp.Compile(q.URLRegex)
-		if err == nil {
-			filtered := out[:0]
-			for _, r := range out {
-				if re.MatchString(r.URL) {
-					filtered = append(filtered, r)
-				}
-			}
-			out = filtered
-		}
 	}
 	return out, total, nil
 }
@@ -652,8 +756,10 @@ func scanRecords(rows *sql.Rows) ([]Record, error) {
 	return out, rows.Err()
 }
 
-// Get returns one record by id, including headers and body.
-func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
+// GetMeta returns one record by id with inline payloads only, keeping external
+// body files on disk so callers can read head/tail or byte ranges without
+// loading multi-megabyte payloads into memory.
+func (s *Store) GetMeta(ctx context.Context, id string) (*Record, error) {
 	row := s.read.QueryRowContext(ctx, "SELECT "+columns+" FROM requests WHERE request_id = ?", id)
 	var r Record
 	var failed, reqTrunc, bodyTrunc, intercepted int
@@ -670,9 +776,8 @@ func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
 	r.ReqTruncated = reqTrunc != 0
 	r.BodyTruncated = bodyTrunc != 0
 	r.Intercepted = intercepted != 0
-	// Resolve externalised payloads transparently.
-	r.Body = s.readBody(body, r.BodyFile)
-	r.ReqBody = s.readBody(reqBody, r.ReqFile)
+	r.Body = body
+	r.ReqBody = reqBody
 	if r.BodySize == 0 && len(r.Body) > 0 {
 		r.BodySize = int64(len(r.Body))
 	}
@@ -682,10 +787,29 @@ func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
 	return &r, nil
 }
 
+// Get returns one record by id, transparently resolving external body files.
+func (s *Store) Get(ctx context.Context, id string) (*Record, error) {
+	r, err := s.GetMeta(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	r.Body = s.readBody(r.Body, r.BodyFile)
+	r.ReqBody = s.readBody(r.ReqBody, r.ReqFile)
+	if r.BodySize == 0 && len(r.Body) > 0 {
+		r.BodySize = int64(len(r.Body))
+	}
+	if r.ReqSize == 0 && len(r.ReqBody) > 0 {
+		r.ReqSize = int64(len(r.ReqBody))
+	}
+	return r, nil
+}
+
 // Search matches a pattern in the URL, request body or response body.
-// Non-regex searches run entirely inside SQLite (LIKE), so large response
-// bodies are never copied into Go memory; only matching rows come back.
-// Regex searches read only the target column to keep memory bounded.
+// When scope only touches SQLite columns (url, or request/response with no
+// externalised files on disk) non-regex searches run directly in SQLite.
+// Otherwise candidates are scanned in newest-first order with streaming 64KB
+// chunk reads over external body files so oversized responses and requests
+// remain fully searchable without loading whole files into memory.
 func (s *Store) Search(ctx context.Context, session, appid, pattern, scope string, useRegex bool, limit int) ([]Record, error) {
 	base := []string{"1=1"}
 	args := []any{}
@@ -711,31 +835,49 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 		joiner = " OR "
 	}
 
-	if !useRegex {
+	hasExternal := false
+	if scope != "url" {
+		extCond := "body_file <> ''"
+		if scope == "request" {
+			extCond = "req_file <> ''"
+		} else if scope == "all" {
+			extCond = "(body_file <> '' OR req_file <> '')"
+		}
+		var cnt int
+		if err := s.read.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM requests WHERE "+strings.Join(base, " AND ")+" AND "+extCond, args...).Scan(&cnt); err == nil && cnt > 0 {
+			hasExternal = true
+		}
+	}
+
+	if !useRegex && !hasExternal {
 		conds := make([]string, 0, len(terms))
 		for _, term := range terms {
 			like := "%" + term.Text + "%"
-			op := "LIKE"
+			likeOp := "LIKE"
 			if term.Negate {
-				op = "NOT LIKE"
+				likeOp = "NOT LIKE"
 			}
 			switch scope {
 			case "request":
-				conds = append(conds, "post_data "+op+" ?")
-				args = append(args, like)
+				if term.Negate {
+					conds = append(conds, "NOT (COALESCE(post_data,'') LIKE ? OR COALESCE(CAST(req_body AS TEXT),'') LIKE ?)")
+				} else {
+					conds = append(conds, "(COALESCE(post_data,'') LIKE ? OR COALESCE(CAST(req_body AS TEXT),'') LIKE ?)")
+				}
+				args = append(args, like, like)
 			case "response":
-				conds = append(conds, "CAST(body AS TEXT) "+op+" ?")
+				conds = append(conds, "COALESCE(CAST(body AS TEXT),'') "+likeOp+" ?")
 				args = append(args, like)
 			case "all":
-				// Negation must cover the whole side: "none of url/body contain x".
 				if term.Negate {
-					conds = append(conds, "NOT (url LIKE ? OR post_data LIKE ? OR CAST(body AS TEXT) LIKE ?)")
+					conds = append(conds, "NOT (url LIKE ? OR COALESCE(post_data,'') LIKE ? OR COALESCE(CAST(req_body AS TEXT),'') LIKE ? OR COALESCE(CAST(body AS TEXT),'') LIKE ?)")
 				} else {
-					conds = append(conds, "(url LIKE ? OR post_data LIKE ? OR CAST(body AS TEXT) LIKE ?)")
+					conds = append(conds, "(url LIKE ? OR COALESCE(post_data,'') LIKE ? OR COALESCE(CAST(req_body AS TEXT),'') LIKE ? OR COALESCE(CAST(body AS TEXT),'') LIKE ?)")
 				}
-				args = append(args, like, like, like)
+				args = append(args, like, like, like, like)
 			default: // url
-				conds = append(conds, "url "+op+" ?")
+				conds = append(conds, "url "+likeOp+" ?")
 				args = append(args, like)
 			}
 		}
@@ -751,58 +893,60 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 		return scanSummary(rows)
 	}
 
-	// Regex: SQLite has no regex operator, so fetch only the target text and
-	// filter in Go. The candidate window is bounded to protect memory.
-	var column string
-	switch scope {
-	case "request":
-		column = "COALESCE(post_data,'')"
-	case "response":
-		column = "COALESCE(CAST(body AS TEXT),'')"
-	case "all":
-		column = "(url || ' ' || COALESCE(post_data,'') || ' ' || COALESCE(CAST(body AS TEXT),''))"
-	default:
-		column = "url"
-	}
-	compiled := make([]*regexp.Regexp, 0, len(terms))
-	for _, term := range terms {
-		re, err := regexp.Compile(term.Text)
-		if err != nil {
-			return nil, err
+	var compiled []*regexp.Regexp
+	if useRegex {
+		compiled = make([]*regexp.Regexp, 0, len(terms))
+		for _, term := range terms {
+			re, err := regexp.Compile(term.Text)
+			if err != nil {
+				return nil, err
+			}
+			compiled = append(compiled, re)
 		}
-		compiled = append(compiled, re)
 	}
+
 	rows, err := s.read.QueryContext(ctx,
-		"SELECT request_id, "+column+" FROM requests WHERE "+strings.Join(base, " AND ")+
-			" ORDER BY started_ms DESC LIMIT 2000", args...)
+		`SELECT request_id, url, COALESCE(post_data,''), req_body, COALESCE(req_kind,''), COALESCE(req_file,''),
+		        body, COALESCE(body_kind,''), COALESCE(body_file,''), COALESCE(mime_type,'')
+		 FROM requests WHERE `+strings.Join(base, " AND ")+` ORDER BY started_ms DESC LIMIT 2000`, args...)
 	if err != nil {
 		return nil, err
 	}
 	var ids []string
 	for rows.Next() {
-		var id, text string
-		if err := rows.Scan(&id, &text); err != nil {
+		var id, urlStr, postData, reqKind, reqFile, bodyKind, bodyFile, mimeType string
+		var reqBody, respBody []byte
+		if err := rows.Scan(&id, &urlStr, &postData, &reqBody, &reqKind, &reqFile, &respBody, &bodyKind, &bodyFile, &mimeType); err != nil {
 			continue
 		}
-		// AND: every term must match; OR: any term matches. Negated terms
-		// invert their own match and combine the same way.
-		matched := op != "or"
-		for i, re := range compiled {
-			hit := re.MatchString(text)
-			if terms[i].Negate {
-				hit = !hit
+		hits := make([]bool, len(terms))
+		switch scope {
+		case "request":
+			matchTermsInBytes([]byte(postData), terms, compiled, useRegex, hits)
+			matchTermsInBytes(reqBody, terms, compiled, useRegex, hits)
+			if reqFile != "" && !isSkipSearchMedia(reqKind, "") {
+				matchTermsInFile(reqFile, terms, compiled, useRegex, hits)
 			}
-			if op == "or" {
-				if hit {
-					matched = true
-					break
-				}
-			} else if !hit {
-				matched = false
-				break
+		case "response":
+			matchTermsInBytes(respBody, terms, compiled, useRegex, hits)
+			if bodyFile != "" && !isSkipSearchMedia(bodyKind, mimeType) {
+				matchTermsInFile(bodyFile, terms, compiled, useRegex, hits)
 			}
+		case "all":
+			matchTermsInBytes([]byte(urlStr), terms, compiled, useRegex, hits)
+			matchTermsInBytes([]byte(postData), terms, compiled, useRegex, hits)
+			matchTermsInBytes(reqBody, terms, compiled, useRegex, hits)
+			matchTermsInBytes(respBody, terms, compiled, useRegex, hits)
+			if reqFile != "" && !isSkipSearchMedia(reqKind, "") {
+				matchTermsInFile(reqFile, terms, compiled, useRegex, hits)
+			}
+			if bodyFile != "" && !isSkipSearchMedia(bodyKind, mimeType) {
+				matchTermsInFile(bodyFile, terms, compiled, useRegex, hits)
+			}
+		default: // url
+			matchTermsInBytes([]byte(urlStr), terms, compiled, useRegex, hits)
 		}
-		if matched {
+		if evalTermHits(terms, hits, op) {
 			ids = append(ids, id)
 			if len(ids) >= limit {
 				break
@@ -819,7 +963,7 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 		idArgs[i] = id
 	}
 	res, err := s.read.QueryContext(ctx,
-		"SELECT "+summaryColumns+" FROM requests WHERE request_id IN ("+placeholders+")", idArgs...)
+		"SELECT "+summaryColumns+" FROM requests WHERE request_id IN ("+placeholders+") ORDER BY started_ms DESC", idArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -827,9 +971,12 @@ func (s *Store) Search(ctx context.Context, session, appid, pattern, scope strin
 	return scanSummary(res)
 }
 
-// summaryColumns excludes the body so list/search never copy large blobs.
+// summaryColumns excludes BLOB payloads so list/search never copy large data,
+// while exposing compact size/kind/file metadata for externalised bodies.
 const summaryColumns = `request_id, session_id, appid, url, method, resource_type, status,
-	status_text, mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text, intercepted`
+	status_text, mime_type, started_ms, finished_ms, duration_ms, bytes, failed, error_text,
+	COALESCE(req_kind,''), COALESCE(req_size,0), COALESCE(req_file,''),
+	COALESCE(body_kind,''), COALESCE(body_size,0), COALESCE(body_file,''), intercepted`
 
 func scanSummary(rows *sql.Rows) ([]Record, error) {
 	out := []Record{}
@@ -838,7 +985,9 @@ func scanSummary(rows *sql.Rows) ([]Record, error) {
 		var failed, intercepted int
 		if err := rows.Scan(&r.RequestID, &r.SessionID, &r.AppID, &r.URL, &r.Method,
 			&r.ResourceType, &r.Status, &r.StatusText, &r.MimeType, &r.StartedMS,
-			&r.FinishedMS, &r.DurationMS, &r.Bytes, &failed, &r.ErrorText, &intercepted); err != nil {
+			&r.FinishedMS, &r.DurationMS, &r.Bytes, &failed, &r.ErrorText,
+			&r.ReqKind, &r.ReqSize, &r.ReqFile,
+			&r.BodyKind, &r.BodySize, &r.BodyFile, &intercepted); err != nil {
 			return nil, err
 		}
 		r.Failed = failed != 0
@@ -872,7 +1021,7 @@ func ParsePattern(pattern string) ([]Term, string, error) {
 	if len(trimmed) > 2048 {
 		return nil, "", errors.New("pattern 过长（上限 2048 字符）")
 	}
-	trimmed = strings.TrimSpace(strings.Trim(trimmed, "()"))
+	trimmed = trimOuterParens(trimmed)
 
 	op := "and"
 	sep := ""
@@ -896,7 +1045,7 @@ func ParsePattern(pattern string) ([]Term, string, error) {
 
 	terms := make([]Term, 0, len(parts))
 	for _, raw := range parts {
-		text := strings.TrimSpace(strings.Trim(raw, "()"))
+		text := trimOuterParens(raw)
 		if text == "" {
 			continue
 		}
@@ -923,6 +1072,32 @@ func ParsePattern(pattern string) ([]Term, string, error) {
 		return nil, "", errors.New("搜索词过多（上限 10 个）")
 	}
 	return terms, op, nil
+}
+
+// trimOuterParens strips only balanced wrapping parentheses such as "(a && b)",
+// leaving regex groups like "foo_(bar|baz)" intact.
+func trimOuterParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		depth := 0
+		wraps := true
+		for i := 0; i < len(s); i++ {
+			if s[i] == '(' {
+				depth++
+			} else if s[i] == ')' {
+				depth--
+				if depth == 0 && i < len(s)-1 {
+					wraps = false
+					break
+				}
+			}
+		}
+		if !wraps || depth != 0 {
+			break
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
 }
 
 // splitTopLevel splits on sep while ignoring separators inside quotes.
@@ -979,28 +1154,34 @@ func (s *Store) MarkIntercepted(ctx context.Context, rec *Record) error {
 
 // WSFrame is one WebSocket message in either direction.
 type WSFrame struct {
-	RequestID string `json:"request_id"`
-	URL       string `json:"url"`
-	Direction string `json:"direction"` // sent | received
-	Opcode    int    `json:"opcode"`
-	Size      int    `json:"size"`
-	Payload   []byte `json:"-"`
-	TSMS      int64  `json:"ts_ms"`
+	RequestID   string `json:"request_id"`
+	URL         string `json:"url"`
+	Direction   string `json:"direction"` // sent | received
+	Opcode      int    `json:"opcode"`
+	Size        int    `json:"size"`
+	Payload     []byte `json:"-"`
+	PayloadFile string `json:"-"`
+	TSMS        int64  `json:"ts_ms"`
 }
 
-// AddWSFrame appends a WebSocket frame, truncating oversized payloads.
+// AddWSFrame appends a WebSocket frame, externalising oversized payloads to
+// bodiesDir so SQLite stays compact without truncating data.
 func (s *Store) AddWSFrame(ctx context.Context, f WSFrame) error {
-	payload := f.Payload
-	if len(payload) > 64*1024 {
-		payload = payload[:64*1024]
-		f.Size = len(f.Payload)
+	f.Size = len(f.Payload)
+	var blob []byte
+	var file string
+	if len(f.Payload) <= MaxInlineBody {
+		blob = f.Payload
 	} else {
-		f.Size = len(payload)
+		key := fmt.Sprintf("ws-%s-%d-%d", f.RequestID, f.TSMS, s.wsSeq.Add(1))
+		pb := prepareBodyValue(key, "ws", f.Payload, false, s.bodiesDir)
+		blob = pb.blob
+		file = pb.file
 	}
 	_, err := s.write.ExecContext(ctx,
-		`INSERT INTO ws_frames(request_id, url, direction, opcode, size, payload, ts_ms)
-		 VALUES(?,?,?,?,?,?,?)`,
-		f.RequestID, f.URL, f.Direction, f.Opcode, f.Size, payload, f.TSMS)
+		`INSERT INTO ws_frames(request_id, url, direction, opcode, size, payload, payload_file, ts_ms)
+		 VALUES(?,?,?,?,?,?,?,?)`,
+		f.RequestID, f.URL, f.Direction, f.Opcode, f.Size, blob, file, f.TSMS)
 	return err
 }
 
@@ -1019,9 +1200,9 @@ func (s *Store) ListWSFrames(ctx context.Context, requestID, url string, limit i
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
-	cols := "request_id, url, direction, opcode, size, ts_ms"
+	cols := "request_id, url, direction, opcode, size, COALESCE(payload_file,''), ts_ms"
 	if includePayload {
-		cols = "request_id, url, direction, opcode, size, payload, ts_ms"
+		cols = "request_id, url, direction, opcode, size, payload, COALESCE(payload_file,''), ts_ms"
 	}
 	query := "SELECT " + cols + " FROM ws_frames WHERE " + strings.Join(where, " AND ") +
 		" ORDER BY ts_ms DESC, id DESC LIMIT ?"
@@ -1036,11 +1217,11 @@ func (s *Store) ListWSFrames(ctx context.Context, requestID, url string, limit i
 		var f WSFrame
 		if includePayload {
 			var payload []byte
-			if err := rows.Scan(&f.RequestID, &f.URL, &f.Direction, &f.Opcode, &f.Size, &payload, &f.TSMS); err != nil {
+			if err := rows.Scan(&f.RequestID, &f.URL, &f.Direction, &f.Opcode, &f.Size, &payload, &f.PayloadFile, &f.TSMS); err != nil {
 				return nil, err
 			}
 			f.Payload = payload
-		} else if err := rows.Scan(&f.RequestID, &f.URL, &f.Direction, &f.Opcode, &f.Size, &f.TSMS); err != nil {
+		} else if err := rows.Scan(&f.RequestID, &f.URL, &f.Direction, &f.Opcode, &f.Size, &f.PayloadFile, &f.TSMS); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -1048,10 +1229,16 @@ func (s *Store) ListWSFrames(ctx context.Context, requestID, url string, limit i
 	return out, rows.Err()
 }
 
-// CleanupWSFrames trims frames older than the cutoff.
+// CleanupWSFrames trims frames older than the cutoff and reclaims orphan files.
 func (s *Store) CleanupWSFrames(ctx context.Context, olderThan time.Time) error {
-	_, err := s.write.ExecContext(ctx, "DELETE FROM ws_frames WHERE ts_ms < ?", olderThan.UnixMilli())
-	return err
+	res, err := s.write.ExecContext(ctx, "DELETE FROM ws_frames WHERE ts_ms < ?", olderThan.UnixMilli())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.removeOrphanBodies(ctx)
+	}
+	return nil
 }
 
 // SearchCacheEntry is one cached keyword result for an online search source.
@@ -1141,10 +1328,16 @@ func (s *Store) ClearAll(ctx context.Context) (int64, error) {
 	return affected, nil
 }
 
-// Delete removes one request by id.
+// Delete removes one request by id and reclaims any external body files.
 func (s *Store) Delete(ctx context.Context, id string) error {
-	_, err := s.write.ExecContext(ctx, "DELETE FROM requests WHERE request_id = ?", id)
-	return err
+	res, err := s.write.ExecContext(ctx, "DELETE FROM requests WHERE request_id = ?", id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.removeOrphanBodies(ctx)
+	}
+	return nil
 }
 
 // Clear removes records matching the filters; both empty clears everything.
@@ -1164,7 +1357,11 @@ func (s *Store) Clear(ctx context.Context, appid, session string) (int64, error)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	affected, _ := res.RowsAffected()
+	if affected > 0 {
+		s.removeOrphanBodies(ctx)
+	}
+	return affected, nil
 }
 
 // Cleanup deletes records older than the cutoff and removes body files that no
@@ -1203,6 +1400,17 @@ func (s *Store) removeOrphanBodies(ctx context.Context) {
 		}
 	}
 	rows.Close()
+
+	if wsRows, err := s.read.QueryContext(ctx,
+		"SELECT payload_file FROM ws_frames WHERE payload_file <> ''"); err == nil {
+		for wsRows.Next() {
+			var pf sql.NullString
+			if err := wsRows.Scan(&pf); err == nil && pf.Valid && pf.String != "" {
+				alive[filepath.Clean(pf.String)] = true
+			}
+		}
+		wsRows.Close()
+	}
 
 	entries, err := os.ReadDir(s.bodiesDir)
 	if err != nil {
