@@ -1276,6 +1276,12 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return nil, err
 		}
 		return s.confirmPhoneDialog(ctx, parsed)
+	case "platform.spoof":
+		parsed, err := validatePlatformArgs(args)
+		if err != nil {
+			return nil, err
+		}
+		return s.platformSpoof(ctx, parsed)
 	case "cdp_events":
 		conn := s.current()
 		if conn == nil {

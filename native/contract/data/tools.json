@@ -197,6 +197,27 @@
     }
   },
   {
+    "name": "platform.spoof",
+    "description": "切换 native 层的平台标识，让按「手机端/桌面端」分流的小程序在桌面调试时也能按手机环境运行。\n\nWMPF 的 wx.getSystemInfo、wx.getSystemInfoAsync 与渲染层 wx.getPlatform 都不计算平台值，而是复制同一份 .rdata 字面量 \"windows\"（flue.dll 5.10.7300.414 → flue+0xB1F15A6，7 字节）。本工具经 native hook（tools/native_platform_hook.js，随宿主浏览器进程加载）原地改写这 7 个字节，appservice 与渲染层因此同时生效；替换值必须同为 7 字节（setPlatform 调用点硬编码 len=7），故只接受 android。\n\n开关是持久文件开关 wmpf-mobile-platform.flag，hook 每 200ms 轮询并热应用/回滚，切换后无需重启小程序；hook 在写入前后各校验一次字面量，运行时不匹配则拒绝改写并上报错误。\n\n用法：\n- 开启：{\"value\":\"android\"}。\n- 关闭：{\"value\":\"off\"}（等价于 0 或 windows）。\n- 只读状态：{}（不修改开关）。\n\n验证：开启后取渲染层 iframe 的 wx.getPlatform() 应为 android；也可用 wxapi.list 查看 getSystemInfoAsync 的 bridge 结果里 platform 字段。\n返回：enabled=开关当前是否开启；platform=当前生效的平台值；flag/flag_path=开关文件内容与路径；changed=本次是否改写。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "value": {
+          "type": "string",
+          "enum": [
+            "android",
+            "off",
+            "0",
+            "windows"
+          ],
+          "title": "平台取值",
+          "description": "android=伪装手机端；off/0/windows=恢复 windows。省略时只读状态，不修改开关。"
+        }
+      }
+    }
+  },
+  {
     "name": "confirm_phone_dialog",
     "description": "处理小程序手机号授权弹窗（wx.getPhoneNumber）。该弹窗由 Chromium 原生 Views 绘制，CDP 无法命中/点击；本工具通过 native hook 直接完成「确认/拒绝」或「自动允许」，无需识别界面或坐标。\n\n两种能力：\n1) 手动（action）：action=allow/deny 对当前正在显示的手机号授权弹窗执行确认或拒绝。不传 action 且不传 auto 时，默认等价于 action=allow（即裸调用=确认当前弹窗）。\n2) 自动开关（auto）：auto=true/false 显式设置持久「自动允许」开关。开启后手机号弹窗在渲染前即被截断并直接回调允许（零弹窗、零点击、无网络请求）。该参数为显式设置：不传它时不会修改开关状态。安装默认即为开启。\n\n典型用法：\n- 关闭自动允许、改手动点确认：{\"auto\": false}，随后 {\"action\": \"allow\"}。\n- 仅确认当前弹窗：{} 或 {\"action\": \"allow\"}。\n- 拒绝：{\"action\": \"deny\"}。\n\n前置：需先 launch（并由本工作台观测器随宿主进程加载 native hook），且目标小程序浏览器进程在运行。仅作用于手机号授权弹窗，不影响其他类型弹窗。\n返回：auto=当前开关是否开启；auto_changed=本次是否修改了开关；manual_dispatched=是否派发了手动动作；confirmed/result=是否观测到 native hook 完成动作。",
     "inputSchema": {
