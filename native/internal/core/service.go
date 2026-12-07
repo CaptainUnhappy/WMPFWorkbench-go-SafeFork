@@ -285,6 +285,53 @@ func (s *Service) waitTargetActive(ctx context.Context, sessionID, target string
 	}
 }
 
+func (s *Service) closeSessionResources(ctx context.Context, sid string) (any, error) {
+	if sid == "" || s.Runtime == nil {
+		return nil, nil
+	}
+	closingWS := s.sessionWebsocket(sid)
+	if validSessionID(sid) {
+		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-unhide-"+sid+".flag"))
+		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-window-mode-"+sid+".txt"))
+		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-close-bridge-"+sid+".txt"))
+		clearNativeJumpHookForSession(sid)
+		clearPhoneDialogForSession(sid)
+	}
+	var closingConn *cdp.Session
+	s.mu.Lock()
+	delete(s.twoHop, sid)
+	if closingWS != "" && s.cdpPool != nil {
+		closingConn = s.cdpPool[closingWS]
+		delete(s.cdpPool, closingWS)
+		if s.activeWS == closingWS {
+			s.activeWS = ""
+			s.session = nil
+			for ws, conn := range s.cdpPool {
+				s.activeWS = ws
+				s.session = conn
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	if closingConn != nil {
+		closingConn.Close()
+	}
+	return s.Runtime.CloseSession(ctx, sid)
+}
+
+// cleanupFailedSession tears down a session that failed or timed out during
+// launch using a fresh bounded context, so cleanup still completes even when
+// the caller's launch context has already expired.
+func (s *Service) cleanupFailedSession(sid string) {
+	if sid == "" || s.Runtime == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_, _ = s.closeSessionResources(closeCtx, sid)
+}
+
 func (s *Service) rememberTwoHop(sessionID string, hop twoHopSession) {
 	s.mu.Lock()
 	if s.twoHop == nil {
@@ -1169,9 +1216,11 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return ""
 		}
 		result, err := launchOnce()
-		if twoHop {
-			s.rememberTwoHop(sessionID(result), hop)
-			_ = armNativeJumpHookForSession(sessionID(result), target)
+		if err == nil && twoHop {
+			if sid := sessionID(result); sid != "" {
+				s.rememberTwoHop(sid, hop)
+				_ = armNativeJumpHookForSession(sid, target)
+			}
 		}
 		waitReady, _ := args["wait_ready"].(bool)
 		if err != nil || (!waitReady && !twoHop) {
@@ -1184,25 +1233,35 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if !hasWaiter && !twoHop {
 			return result, nil
 		}
+		completeTwoHop := func(sid string) (any, error) {
+			var jumpErr error
+			if _, jumpErr = s.connect(ctx, s.sessionWebsocket(sid), ""); jumpErr == nil {
+				jumpErr = s.directJump(ctx, target)
+			}
+			if jumpErr == nil {
+				jumpErr = s.waitTargetActive(ctx, sid, target)
+			}
+			if jumpErr == nil {
+				s.finishTwoHopWindow(ctx, sid, &hop)
+			}
+			row := annotateLaunch(s.freshSessionRow(sid), target, hop)
+			if jumpErr != nil {
+				// Never leave a hidden bridge session running after a failed jump.
+				s.cleanupFailedSession(sid)
+			}
+			return row, jumpErr
+		}
 		restartBad, _ := args["restart_on_bad_preload"].(bool)
 		restartAny, _ := args["restart_on_failure"].(bool)
 		allowRestart := restartBad || restartAny
-		ready, err := s.waitForReady(ctx, sessionID(result), twoHop, allowRestart)
+		firstSID := sessionID(result)
+		ready, err := s.waitForReady(ctx, firstSID, twoHop, allowRestart)
 		if err == nil {
 			if row, ok := ready.(map[string]any); ok {
 				row["restarted"] = false
 			}
 			if twoHop {
-				if _, err = s.connect(ctx, s.sessionWebsocket(sessionID(result)), ""); err == nil {
-					err = s.directJump(ctx, target)
-				}
-				if err == nil {
-					err = s.waitTargetActive(ctx, sessionID(result), target)
-				}
-				if err == nil {
-					s.finishTwoHopWindow(ctx, sessionID(result), &hop)
-				}
-				ready = annotateLaunch(s.freshSessionRow(sessionID(result)), target, hop)
+				ready, err = completeTwoHop(firstSID)
 			}
 			return ready, err
 		}
@@ -1229,39 +1288,34 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			}
 			return v, e
 		}
-		shouldRestart := allowRestart && recoverableReadyFailure(reason)
+		// Always close and clean up the failed first session before either
+		// returning the error or starting a clean retry attempt.
+		s.cleanupFailedSession(firstSID)
+		shouldRestart := allowRestart && recoverableReadyFailure(reason) && ctx.Err() == nil
 		if !shouldRestart {
 			return withReason(ready, err)
 		}
-		_, _ = s.Runtime.CloseSession(ctx, sessionID(result))
 		result, err = launchOnce()
 		if err != nil {
 			return withReason(result, err)
 		}
-		if twoHop {
-			s.rememberTwoHop(sessionID(result), hop)
-			_ = armNativeJumpHookForSession(sessionID(result), target)
+		secondSID := sessionID(result)
+		if twoHop && secondSID != "" {
+			s.rememberTwoHop(secondSID, hop)
+			_ = armNativeJumpHookForSession(secondSID, target)
 		}
-		ready, err = s.waitForReady(ctx, sessionID(result), twoHop, false)
+		ready, err = s.waitForReady(ctx, secondSID, twoHop, false)
 		if err == nil {
 			if row, ok := ready.(map[string]any); ok {
 				row["restarted"] = true
 				row["restart_reason"] = reason
 			}
 			if twoHop {
-				if _, err = s.connect(ctx, s.sessionWebsocket(sessionID(result)), ""); err == nil {
-					err = s.directJump(ctx, target)
-				}
-				if err == nil {
-					err = s.waitTargetActive(ctx, sessionID(result), target)
-				}
-				if err == nil {
-					s.finishTwoHopWindow(ctx, sessionID(result), &hop)
-				}
-				ready = annotateLaunch(s.freshSessionRow(sessionID(result)), target, hop)
+				ready, err = completeTwoHop(secondSID)
 			}
 			return ready, err
 		}
+		s.cleanupFailedSession(secondSID)
 		return withReason(ready, err)
 	case "close_runtime":
 		sid := str(args, "session_id")
@@ -1271,33 +1325,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if s.Runtime == nil {
 			return map[string]any{"ok": false, "session_id": sid, "state": "unknown", "reason": "找不到此会话"}, nil
 		}
-		closingWS := s.sessionWebsocket(sid)
-		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-unhide-"+sid+".flag"))
-		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-window-mode-"+sid+".txt"))
-		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-close-bridge-"+sid+".txt"))
-		clearNativeJumpHookForSession(sid)
-		clearPhoneDialogForSession(sid)
-		var closingConn *cdp.Session
-		s.mu.Lock()
-		delete(s.twoHop, sid)
-		if closingWS != "" && s.cdpPool != nil {
-			closingConn = s.cdpPool[closingWS]
-			delete(s.cdpPool, closingWS)
-			if s.activeWS == closingWS {
-				s.activeWS = ""
-				s.session = nil
-				for ws, conn := range s.cdpPool {
-					s.activeWS = ws
-					s.session = conn
-					break
-				}
-			}
-		}
-		s.mu.Unlock()
-		if closingConn != nil {
-			closingConn.Close()
-		}
-		return s.Runtime.CloseSession(ctx, sid)
+		return s.closeSessionResources(ctx, sid)
 	case "cdp_local_targets":
 		return s.targets(ctx, str(args, "base"))
 	case "cdp_connect":
