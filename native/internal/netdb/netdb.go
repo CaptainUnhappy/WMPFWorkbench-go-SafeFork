@@ -550,19 +550,19 @@ func (s *Store) Flush(timeout time.Duration) {
 }
 
 func (s *Store) Close() error {
+	var err error
 	s.once.Do(func() {
 		close(s.done)
 		s.wg.Wait()
-	})
-	var err error
-	if s.write != nil {
-		err = s.write.Close()
-	}
-	if s.read != nil {
-		if e := s.read.Close(); err == nil {
-			err = e
+		if s.write != nil {
+			err = s.write.Close()
 		}
-	}
+		if s.read != nil {
+			if e := s.read.Close(); err == nil {
+				err = e
+			}
+		}
+	})
 	return err
 }
 

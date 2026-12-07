@@ -655,18 +655,11 @@ func New(p app.Paths) *Service {
 	return svc
 }
 func (s *Service) Close() {
-	if s.maintStop != nil {
-		close(s.maintStop)
-		s.maintStop = nil
-	}
-	if s.fetch != nil {
-		s.fetch.Stop()
-	}
-	if s.netDB != nil {
-		_ = s.netDB.Close()
-		s.netDB = nil
-	}
 	s.mu.Lock()
+	maintStop := s.maintStop
+	s.maintStop = nil
+	store := s.netDB
+	s.netDB = nil
 	toClose := []*cdp.Session{}
 	seen := map[*cdp.Session]bool{}
 	for _, conn := range s.cdpPool {
@@ -682,6 +675,18 @@ func (s *Service) Close() {
 	s.session = nil
 	s.activeWS = ""
 	s.mu.Unlock()
+	if maintStop != nil {
+		close(maintStop)
+	}
+	if s.fetch != nil {
+		s.fetch.Stop()
+	}
+	if s.network != nil {
+		s.network.Stop()
+	}
+	if store != nil {
+		_ = store.Close()
+	}
 	for _, conn := range toClose {
 		conn.Close()
 	}
@@ -693,6 +698,11 @@ func (s *Service) Close() {
 	}
 	if s.Jobs != nil {
 		s.Jobs.Close()
+	}
+	if s.LoginSvc != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = s.LoginSvc.Stop(stopCtx)
+		cancel()
 	}
 }
 func (s *Service) Sessions() []map[string]any {
@@ -744,7 +754,11 @@ func boolean(args map[string]any, key string) bool { b, _ := args[key].(bool); r
 func (s *Service) current() *cdp.Session { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
 
 // networkStore returns the SQLite-backed network recorder, if it opened.
-func (s *Service) networkStore() *netdb.Store { return s.netDB }
+func (s *Service) networkStore() *netdb.Store {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.netDB
+}
 
 // activeSessionKey identifies the current bridge connection for record grouping.
 func (s *Service) activeSessionKey() string {
@@ -1395,10 +1409,15 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return map[string]any{"ok": false, "code": "not_connected", "error": "先调 cdp_connect"}, nil
 		}
 		methods := []string{}
-		if list, ok := args["method_filter"].([]any); ok {
+		switch list := args["method_filter"].(type) {
+		case []any:
 			for _, m := range list {
-				methods = append(methods, m.(string))
+				if text, ok := m.(string); ok {
+					methods = append(methods, text)
+				}
 			}
+		case []string:
+			methods = append(methods, list...)
 		}
 		out, err := conn.Buffer.Read(ctx, cdp.ReadOptions{Methods: methods, Limit: integer(args, "limit"), Since: str(args, "since"), WaitMS: integer(args, "wait_ms"), MaxBytes: integer(args, "max_bytes")})
 		if err != nil {
@@ -1592,10 +1611,16 @@ func (s *Service) index(ctx context.Context, args map[string]any) (any, error) {
 			return nil, err
 		}
 		stats, err := s.Local.Stats(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if stats == nil {
+			stats = map[string]any{}
+		}
 		stats["app_count"] = idx.AppCount
 		stats["db"] = s.Local.DBPath()
 		stats["json"] = s.Local.JSONPath()
-		return stats, err
+		return stats, nil
 	case "browse":
 		limit, offset := integer(args, "limit"), integer(args, "offset")
 		if limit < 1 || limit > 200 || offset < 0 {

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -128,6 +129,11 @@ func (f *FetchTool) pump(conn *cdp.Session, stop chan struct{}) {
 		readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		since := ""
 		f.mu.Lock()
+		if f.stop != stop {
+			f.mu.Unlock()
+			cancel()
+			return
+		}
 		if !f.started {
 			since = "now"
 		} else {
@@ -139,16 +145,40 @@ func (f *FetchTool) pump(conn *cdp.Session, stop chan struct{}) {
 			WaitMS: 1000, MaxBytes: 40000,
 		})
 		cancel()
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		if err != nil {
+			if errors.Is(err, cdp.ErrCursor) {
+				f.mu.Lock()
+				if f.stop == stop {
+					f.cursor = ""
+					f.started = false
+				}
+				f.mu.Unlock()
+			}
 			select {
 			case <-stop:
 				return
-			default:
+			case <-time.After(200 * time.Millisecond):
 			}
-			time.Sleep(200 * time.Millisecond)
 			continue
 		}
+		if page.ConnectionState == "closed" && len(page.Events) == 0 {
+			f.mu.Lock()
+			if f.stop == stop {
+				f.running = false
+			}
+			f.mu.Unlock()
+			return
+		}
 		f.mu.Lock()
+		if f.stop != stop {
+			f.mu.Unlock()
+			return
+		}
 		f.cursor = page.NextCursor
 		f.started = true
 		for _, ev := range page.Events {
@@ -161,9 +191,7 @@ func (f *FetchTool) pump(conn *cdp.Session, stop chan struct{}) {
 			_, _ = conn.Send(sendCtx, "Fetch.continueRequest",
 				map[string]any{"requestId": req.ID}, "")
 			sendCancel()
-			f.mu.Lock()
-			delete(f.pending, req.ID)
-			f.mu.Unlock()
+			f.drop(req.ID)
 		}
 	}
 }
@@ -335,6 +363,15 @@ func (f *FetchTool) fulfillRequest(ctx context.Context, svc *Service, args map[s
 func (f *FetchTool) drop(id string) {
 	f.mu.Lock()
 	delete(f.pending, id)
+	if len(f.order) > 0 {
+		kept := f.order[:0]
+		for _, existing := range f.order {
+			if existing != id {
+				kept = append(kept, existing)
+			}
+		}
+		f.order = kept
+	}
 	f.mu.Unlock()
 }
 
@@ -352,9 +389,9 @@ func (f *FetchTool) disable(ctx context.Context, svc *Service) (any, error) {
 			f.drop(id)
 		}
 	}
-	if _, err := sendDebugger(ctx, svc, "Fetch.disable", nil); err != nil {
-		return map[string]any{"ok": false, "error": err.Error()}, nil
-	}
+	_, disableErr := sendDebugger(ctx, svc, "Fetch.disable", nil)
+	// Always stop the local pump even if the CDP connection is already gone so
+	// an orphaned goroutine cannot keep spinning.
 	f.mu.Lock()
 	if f.stop != nil {
 		close(f.stop)
@@ -364,6 +401,9 @@ func (f *FetchTool) disable(ctx context.Context, svc *Service) (any, error) {
 	f.pending = map[string]*fetchRequest{}
 	f.order = nil
 	f.mu.Unlock()
+	if disableErr != nil {
+		return map[string]any{"ok": false, "error": disableErr.Error()}, nil
+	}
 	return map[string]any{"ok": true, "disabled": true, "released": len(ids)}, nil
 }
 

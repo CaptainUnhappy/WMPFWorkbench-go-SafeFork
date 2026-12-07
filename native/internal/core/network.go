@@ -19,6 +19,7 @@ import (
 // history lives in SQLite so it survives restarts and queries stay fast.
 type NetworkTool struct {
 	mu             sync.Mutex
+	collectMu      sync.Mutex
 	connKey        string
 	cursor         string
 	started        bool
@@ -28,6 +29,8 @@ type NetworkTool struct {
 	appid          string
 	active         map[string]*netdb.Record
 	bodyCh         chan string
+	bodyStop       chan struct{}
+	stopOnce       sync.Once
 	bodyOnce       sync.Once
 	caching        atomic.Uint64
 	policy         cachePolicy
@@ -37,7 +40,25 @@ type NetworkTool struct {
 
 func newNetworkTool() *NetworkTool {
 	return &NetworkTool{active: map[string]*netdb.Record{}, bodyCh: make(chan string, 512),
-		policy: defaultCachePolicy(), wsURLs: map[string]string{}}
+		bodyStop: make(chan struct{}),
+		policy:   defaultCachePolicy(), wsURLs: map[string]string{}}
+}
+
+func (n *NetworkTool) Stop() {
+	if n == nil {
+		return
+	}
+	n.stopOnce.Do(func() {
+		if n.bodyStop != nil {
+			close(n.bodyStop)
+		}
+	})
+}
+
+func (n *NetworkTool) activeContext() (string, string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.session, n.appid
 }
 
 func (n *NetworkTool) resetFor(conn *cdp.Session) {
@@ -51,6 +72,7 @@ func (n *NetworkTool) resetFor(conn *cdp.Session) {
 		n.connKey = key
 		n.cursor, n.started, n.enabled = "", false, false
 		n.active = map[string]*netdb.Record{}
+		n.wsURLs = map[string]string{}
 	}
 }
 
@@ -87,7 +109,10 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 		return map[string]any{"ok": false, "error": "网络数据库未初始化"}, nil
 	}
 	n.resetFor(conn)
-	n.session, n.appid = svc.activeLaunch()
+	sess, appid := svc.activeLaunch()
+	n.mu.Lock()
+	n.session, n.appid = sess, appid
+	n.mu.Unlock()
 	n.bodyOnce.Do(func() { go n.bodyWorker(svc, store) })
 	if err := n.ensureEnabled(ctx, svc); err != nil {
 		return map[string]any{"ok": false, "error": "Network.enable 失败: " + err.Error()}, nil
@@ -154,6 +179,8 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 
 // collect drains new Network.* events into the active map and the database.
 func (n *NetworkTool) collect(ctx context.Context, conn *cdp.Session, store *netdb.Store, session string) {
+	n.collectMu.Lock()
+	defer n.collectMu.Unlock()
 	for {
 		n.mu.Lock()
 		since := ""
@@ -297,13 +324,14 @@ func (n *NetworkTool) applyLocked(ev map[string]any, session, appid string) *net
 }
 
 func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.Store, args map[string]any) (any, error) {
+	curSession, curAppID := n.activeContext()
 	session := str(args, "session_id")
 	if session == "" {
-		session = n.session
+		session = curSession
 	}
 	appid := str(args, "appid")
 	if appid == "" {
-		appid = n.appid
+		appid = curAppID
 	}
 	n.collect(ctx, conn, store, session)
 	// Writes are batched; wait for the queue to drain so a just-captured
@@ -367,7 +395,8 @@ func (n *NetworkTool) get(ctx context.Context, svc *Service, store *netdb.Store,
 	}
 	// Pull any new events first so a just-finished request is visible.
 	if conn := svc.current(); conn != nil {
-		n.collect(ctx, conn, store, n.session)
+		curSession, _ := n.activeContext()
+		n.collect(ctx, conn, store, curSession)
 	}
 	store.Flush(2 * time.Second)
 	rec, err := store.GetMeta(ctx, id)
@@ -519,15 +548,28 @@ func defaultCachePolicy() cachePolicy {
 // bodyWorker caches response bodies in the background with bounded concurrency.
 func (n *NetworkTool) bodyWorker(svc *Service, store *netdb.Store) {
 	sem := make(chan struct{}, 2)
-	for id := range n.bodyCh {
-		if svc.current() == nil {
+	for {
+		var id string
+		select {
+		case <-n.bodyStop:
+			return
+		case id = <-n.bodyCh:
+		}
+		if svc.current() == nil || svc.networkStore() == nil {
 			continue
 		}
-		sem <- struct{}{}
+		select {
+		case <-n.bodyStop:
+			return
+		case sem <- struct{}{}:
+		}
 		go func(id string) {
 			defer func() { <-sem }()
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
+			if svc.networkStore() == nil {
+				return
+			}
 			rec, err := store.GetMeta(ctx, id)
 			if err != nil || len(rec.Body) > 0 || rec.BodyFile != "" {
 				return
@@ -586,7 +628,8 @@ func (n *NetworkTool) body(ctx context.Context, svc *Service, store *netdb.Store
 		return map[string]any{"ok": false, "error": "side 只能是 request 或 response"}, nil
 	}
 	if conn := svc.current(); conn != nil {
-		n.collect(ctx, conn, store, n.session)
+		curSession, _ := n.activeContext()
+		n.collect(ctx, conn, store, curSession)
 	}
 	store.Flush(2 * time.Second)
 	rec, err := store.GetMeta(ctx, id)
@@ -837,6 +880,8 @@ func (n *NetworkTool) handleWS(ev map[string]any) {
 		if url, ok := params["url"].(string); ok {
 			n.wsURLs[id] = url
 		}
+	case "Network.webSocketClosed":
+		delete(n.wsURLs, id)
 	case "Network.webSocketFrameSent", "Network.webSocketFrameReceived":
 		resp, _ := params["response"].(map[string]any)
 		if resp == nil {
@@ -885,7 +930,8 @@ func (n *NetworkTool) ws(ctx context.Context, svc *Service, store *netdb.Store, 
 		return map[string]any{"ok": false, "error": "需要 request_id 或 url"}, nil
 	}
 	if conn := svc.current(); conn != nil {
-		n.collect(ctx, conn, store, n.session)
+		curSession, _ := n.activeContext()
+		n.collect(ctx, conn, store, curSession)
 	}
 	limit := integer(args, "limit")
 	includePayload := boolArg(args, "include_payload")
