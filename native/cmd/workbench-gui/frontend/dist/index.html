@@ -311,6 +311,7 @@ progress::-webkit-progress-value{background:var(--accent)}
           <label class="check"><input type="checkbox" id="hideWindow">后台隐藏小程序窗口</label>
           <div class="row">
             <button class="primary" id="launchBtn">独立打开小程序</button>
+            <label class="check" title="勾选后小程序看到的 platform 为 android，用于绕过手机端限制；默认勾选"><input type="checkbox" id="androidMode" checked>以安卓模式打开</label>
             <button id="gotoSessions">查看运行会话</button>
           </div>
           <p class="muted small" style="margin:8px 0 0">调试桥：9421 / 62000 · 业务源码、worker、插件及媒体能力仍按实际兼容情况使用。</p>
@@ -402,7 +403,7 @@ progress::-webkit-progress-value{background:var(--accent)}
 const api = window.go?.main?.Backend;
 window.__wmpfApi = api;
 const $ = (id) => document.getElementById(id);
-const state = { tools: [], accounts: [], sessions: [], selectedSession: '', qr: null, qrState: 'idle', qrGen: 0, toolFilter: '', toolGroup: '全部分组', avatarRef: '', lastSide: '', frontLogs: [], dirty: { exportDir:false, mcpBind:false, hideWindow:false, globalSwitch:false } };
+const state = { tools: [], accounts: [], sessions: [], selectedSession: '', qr: null, qrState: 'idle', qrGen: 0, toolFilter: '', toolGroup: '全部分组', avatarRef: '', lastSide: '', frontLogs: [], dirty: { exportDir:false, mcpBind:false, hideWindow:false, androidMode:false, globalSwitch:false } };
 const QR_STATUS = { pending: '等待微信扫描…', scanned: '已扫码，请在手机上确认…', authorized: '已扫码，请在手机上确认（确认后需换取凭证，可能需几十秒，请勿刷新）…', confirmed: '登录成功', expired: '二维码已过期，请刷新', cancelled: '已取消', unknown: '状态未知' };
 const EXPORT_TIMEOUT_MS = 15 * 60 * 1000;
 const EXPORT_MAX_POLLS = 900;
@@ -831,6 +832,7 @@ async function refresh(silent) {
     if (!isDirty('mcpBind', $('mcpBind'))) $('mcpBind').value = config.mcp_bind || '127.0.0.1';
     if (!isDirty('globalSwitch', $('globalSwitch'))) $('globalSwitch').checked = config.mcp_enabled !== false;
     if (!isDirty('hideWindow', $('hideWindow'))) $('hideWindow').checked = !!config.hide_miniapp_window;
+    if (!isDirty('androidMode', $('androidMode'))) $('androidMode').checked = config.android_mode !== false;
     refreshDumpStatus();
     const loginView = login || {};
     const diagnostic = loginView.diagnostic || {};
@@ -881,6 +883,7 @@ async function bootstrap() {
     renderTools();
     renderSessions(boot.sessions || []);
     $('hideWindow').checked = !!(boot.config || {}).hide_miniapp_window;
+    $('androidMode').checked = (boot.config || {}).android_mode !== false;
     const bootProblems = [];
     if (boot.bundle_error) {
       bootProblems.push('内置组件释放失败：' + boot.bundle_error);
@@ -1187,6 +1190,7 @@ $('exportDir').addEventListener('input', () => markDirty('exportDir'));
 $('exportDir').addEventListener('change', () => markDirty('exportDir'));
 $('mcpBind').addEventListener('change', () => markDirty('mcpBind'));
 $('hideWindow').addEventListener('change', () => markDirty('hideWindow'));
+$('androidMode').addEventListener('change', () => markDirty('androidMode'));
 $('bulkEnable').addEventListener('click', async () => { await bulkTools(true); });
 $('bulkDisable').addEventListener('click', async () => { await bulkTools(false); });
 $('globalSwitch').addEventListener('change', async event => {
@@ -1309,8 +1313,9 @@ $('launchBtn').addEventListener('click', async () => {
   $('launchBtn').disabled = true;
   status('正在启动并等待调试就绪…');
   try {
-    const result = await api.Launch(appid, $('entryInput').value.trim(), seconds, $('hideWindow').checked);
+    const result = await api.Launch(appid, $('entryInput').value.trim(), seconds, $('hideWindow').checked, $('androidMode').checked);
     clearDirty('hideWindow');
+    clearDirty('androidMode');
     const resultState = result && result.state ? String(result.state) : 'ok';
     const reason = result && result.reason ? String(result.reason) : '';
     const failure = result && result.error ? String(result.error) : '';

@@ -727,16 +727,19 @@ func (b *Backend) SearchCapabilities() map[string]any {
 	return map[string]any{"wechat": wechat, "sources": sources}
 }
 
-func (b *Backend) Launch(appid, entry string, seconds int, hide bool) (any, error) {
-	if _, err := b.svc.Config.Update(b.ctx, map[string]any{"hide_miniapp_window": hide}); err != nil {
-		b.logErr("保存窗口设置", err, "")
+func (b *Backend) Launch(appid, entry string, seconds int, hide bool, androidMode bool) (any, error) {
+	if _, err := b.svc.Config.Update(b.ctx, map[string]any{
+		"hide_miniapp_window": hide,
+		"android_mode":        androidMode,
+	}); err != nil {
+		b.logErr("保存启动设置", err, "")
 		return nil, err
 	}
 	duration := "不限时"
 	if seconds > 0 {
 		duration = fmt.Sprintf("%ds", seconds)
 	}
-	ctxInfo := fmt.Sprintf("appid=%s, 时长=%s, 隐藏窗口=%v", appid, duration, hide)
+	ctxInfo := fmt.Sprintf("appid=%s, 时长=%s, 隐藏窗口=%v, 安卓模式=%v", appid, duration, hide, androidMode)
 	if entry != "" {
 		ctxInfo += ", 入口=" + entry
 	}
@@ -746,6 +749,7 @@ func (b *Backend) Launch(appid, entry string, seconds int, hide bool) (any, erro
 	result, err := b.svc.Call(launchCtx, "launch", map[string]any{
 		"appid": appid, "path": entry, "seconds": float64(seconds),
 		"hide_window": hide, "wait_ready": true, "restart_on_failure": true,
+		"android_mode": androidMode,
 	})
 	if err != nil {
 		// preflight failures (e.g. missing runtime DLL) arrive here with a full,
