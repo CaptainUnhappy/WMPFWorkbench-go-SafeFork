@@ -96,7 +96,11 @@ func API(ctx context.Context, p app.Paths, id string, limit, offset int) (map[st
 	}
 	// decrypt_wxapkg's restore output is the primary readable source for an
 	// appid whose runtime cache only holds encrypted packages.
-	restoreRoot := filepath.Join(p.Root, "out", "wxapkg", id)
+	outRoot := p.Out
+	if outRoot == "" {
+		outRoot = filepath.Join(p.Root, "out")
+	}
+	restoreRoot := filepath.Join(outRoot, "wxapkg", id)
 	err = filepath.WalkDir(restoreRoot, func(path string, e fs.DirEntry, err error) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil

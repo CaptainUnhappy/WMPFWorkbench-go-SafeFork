@@ -21,6 +21,7 @@ type Service struct {
 
 func Start(resourceRoot string, port int, token string) (*Service, error) {
 	var srv *http.Server
+	var app *httpapi.App
 	cfg := httpapi.Config{
 		ResourceRoot:      resourceRoot,
 		DBFilename:        httpapi.DefaultDBFilename,
@@ -33,16 +34,19 @@ func Start(resourceRoot string, port int, token string) (*Service, error) {
 		DesktopToken:      token,
 		Shutdown: func() {
 			go func() {
-				if srv == nil {
-					return
+				if srv != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = srv.Shutdown(ctx)
+					cancel()
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = srv.Shutdown(ctx)
+				if app != nil {
+					app.Close()
+				}
 			}()
 		},
 	}
-	app, err := httpapi.NewApp(cfg)
+	var err error
+	app, err = httpapi.NewApp(cfg)
 	if err != nil {
 		return nil, err
 	}

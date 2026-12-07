@@ -162,9 +162,15 @@ func (m *Manager) Start(ctx context.Context, o Options) (map[string]any, error) 
 
 		if err := m.client.Ensure(runCtx); err != nil {
 			t.mu.Lock()
-			t.state = "failed"
-			t.phase = "失败"
-			t.reason = err.Error()
+			if runCtx.Err() != nil {
+				t.state = "cancelled"
+				t.phase = "已取消"
+				t.reason = "任务已取消"
+			} else {
+				t.state = "failed"
+				t.phase = "失败"
+				t.reason = err.Error()
+			}
 			t.finished = time.Now()
 			t.mu.Unlock()
 			return
@@ -173,10 +179,16 @@ func (m *Manager) Start(ctx context.Context, o Options) (map[string]any, error) 
 		// The stream is lossy by design; only the latest structured counter is
 		// kept in the task snapshot.
 		evCtx, stopEvents := context.WithCancel(runCtx)
+		evDone := make(chan struct{})
 		defer stopEvents()
 		go func() {
+			defer close(evDone)
 			_ = m.client.SubscribeEvents(evCtx, func(p dumpclient.Progress) {
 				t.mu.Lock()
+				if t.state != "running" && t.state != "queued" {
+					t.mu.Unlock()
+					return
+				}
 				t.progress = p
 				switch p.Stage {
 				case "download":
@@ -194,6 +206,10 @@ func (m *Manager) Start(ctx context.Context, o Options) (map[string]any, error) 
 		t.mu.Unlock()
 		res, err := m.client.Download(runCtx, o)
 		stopEvents()
+		select {
+		case <-evDone:
+		case <-time.After(500 * time.Millisecond):
+		}
 		t.mu.Lock()
 		t.finished = time.Now()
 		if err != nil {
@@ -228,9 +244,7 @@ func (m *Manager) Status(id string) map[string]any {
 	if t == nil {
 		return map[string]any{"ok": false, "state": "unknown", "task_id": id, "reason": "任务不存在"}
 	}
-	s := t.snapshot()
-	s["ok"] = true
-	return s
+	return t.snapshot()
 }
 
 func (m *Manager) Cancel(id string) map[string]any {

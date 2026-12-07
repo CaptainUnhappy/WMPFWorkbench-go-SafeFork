@@ -227,6 +227,11 @@ func (m *Manager) output(o Options, version string) (string, error) {
 			return "", errors.New("out_dir 不能覆盖运行时用户目录")
 		}
 	}
+	if m.Paths.Data != "" {
+		if dataDir, derr := resolved(m.Paths.Data); derr == nil && strings.EqualFold(path, dataDir) {
+			return "", errors.New("out_dir 不能覆盖运行数据目录")
+		}
+	}
 	return path, nil
 }
 func (m *Manager) Start(o Options) map[string]any {
@@ -512,6 +517,9 @@ func (m *Manager) run(t *task, o Options, rows []app.Package, out, id string) {
 			}
 		})
 		t.event(map[string]any{"stage": "task_final", "state": state})
+		m.mu.Lock()
+		delete(m.tasks, id)
+		m.mu.Unlock()
 	}()
 	unlock, err := config.AcquireLock(ctx, filepath.Join(m.stateDir(), ".worker.lock"))
 	if err != nil {
@@ -584,9 +592,9 @@ func (m *Manager) run(t *task, o Options, rows []app.Package, out, id string) {
 					invalid = append(invalid, map[string]any{"file": item.File, "reason": "未产出包"})
 					continue
 				}
-				st, _ := os.Stat(path)
+				st, statErr := os.Stat(path)
 				magic := strings.ToUpper(hex.EncodeToString(head[:min(len(head), 8)]))
-				if len(head) >= 14 && head[0] == 0xbe && head[13] == 0xed {
+				if statErr == nil && len(head) >= 14 && head[0] == 0xbe && head[13] == 0xed {
 					decrypted = append(decrypted, map[string]any{"file": item.File, "bytes": st.Size(), "magic": magic})
 				} else {
 					invalid = append(invalid, map[string]any{"file": item.File, "magic": magic})

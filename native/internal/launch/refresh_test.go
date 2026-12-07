@@ -34,7 +34,7 @@ func TestRefreshAccessTokenFromBody(t *testing.T) {
 		nonce := r.Header.Get("Ual-Access-Nonce")
 		ts := r.Header.Get("Ual-Access-Timestamp")
 		signed := append(append(append([]byte{}, body...), []byte(ts)...), []byte("df683a7f1c814b4f")...)
-		signed = append(append(signed, []byte("84e752c66ed95c057")...), []byte(nonce)...)
+		signed = append(append(signed, []byte("84e752c6ed95c057")...), []byte(nonce)...)
 		want := fmt.Sprintf("%x", md5.Sum(signed))
 		if r.Header.Get("Ual-Access-Signature") != want {
 			t.Errorf("signature=%s want=%s", r.Header.Get("Ual-Access-Signature"), want)

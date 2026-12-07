@@ -316,6 +316,19 @@ func (a *App) handleQRRoot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func safeQRSessionID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/qr/"), "/")
 	if len(parts) != 2 {
@@ -323,6 +336,10 @@ func (a *App) handleQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID, action := parts[0], parts[1]
+	if !safeQRSessionID(sessionID) {
+		writeError(w, http.StatusBadRequest, "invalid qr session id")
+		return
+	}
 	if sess := a.getQRSession(sessionID); sess != nil && sess.Age() >= a.cfg.QRSessionTTL {
 		a.dropQRSession(sessionID)
 		writeError(w, http.StatusGone, "QR session expired")

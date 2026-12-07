@@ -109,10 +109,17 @@ func (s *Searcher) Search(ctx context.Context, keyword string, limit int, appid 
 	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	if strings.HasPrefix(keyword, "-") {
+		return nil, errors.New("关键词不能以 '-' 开头")
+	}
+	appid = strings.TrimSpace(appid)
+	if appid != "" && strings.HasPrefix(appid, "-") {
+		return nil, errors.New("appid 参数不合法")
+	}
 	args := []string{"--store", s.Store, "--keyword", keyword,
 		"--limit", itoa(limit), "--json"}
-	if strings.TrimSpace(appid) != "" {
-		args = append(args, "--appid", strings.TrimSpace(appid))
+	if appid != "" {
+		args = append(args, "--appid", appid)
 	}
 	cmd := exec.CommandContext(runCtx, s.Exe, args...)
 	cmd.Env = append(os.Environ(), "WXAPKG_REMOTE_HOME="+s.Store)

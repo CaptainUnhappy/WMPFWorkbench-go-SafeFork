@@ -159,9 +159,14 @@ func (c *Client) refreshAndApply(ctx context.Context, session *account.Session) 
 		return err
 	}
 	session.SDKToken = access
+	session.Pairs["accesstoken"] = access
 	session.Pairs["refreshtoken"] = refresh
 	session.Cookie = replaceCookieValue(session.Cookie, "accesstoken", access)
-	return account.PersistDumpTokens(access, refresh)
+	session.Cookie = replaceCookieValue(session.Cookie, "refreshtoken", refresh)
+	if err := account.PersistDumpTokens(access, refresh); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // refreshAccessToken renews an expired UAL access_token via the signed
@@ -195,7 +200,7 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 		return "", "", err
 	}
 	// Same salt/key as other signed Ual-Access requests.
-	hash := md5.Sum([]byte(string(raw) + ts + "df683a7f1c814b4f" + "84e752c66ed95c057" + nonce))
+	hash := md5.Sum([]byte(string(raw) + ts + "df683a7f1c814b4f" + "84e752c6ed95c057" + nonce))
 	req, err := http.NewRequestWithContext(ctx, "POST", c.Endpoint+"/pc_yyb/pcyyb_refresh_token", bytes.NewReader(raw))
 	if err != nil {
 		return "", "", err
@@ -221,13 +226,19 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 		return "", "", fmt.Errorf("刷新请求失败: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", fmt.Errorf("刷新请求返回 HTTP %d", resp.StatusCode)
+	}
 	newToken := ""
 	for _, ck := range resp.Cookies() {
 		if strings.EqualFold(ck.Name, "accesstoken") && ck.Value != "" {
 			newToken = ck.Value
 		}
 	}
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return "", "", fmt.Errorf("读取刷新响应失败: %w", readErr)
+	}
 	var answer struct {
 		Ret      int    `json:"ret"`
 		Code     int    `json:"code"`
@@ -239,7 +250,7 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 		} `json:"user_info"`
 	}
 	if json.Unmarshal(data, &answer) != nil {
-		return "", "", fmt.Errorf("刷新响应无效: %s", string(data))
+		return "", "", fmt.Errorf("刷新响应无效（HTTP %d）", resp.StatusCode)
 	}
 	if answer.Ret != 0 || answer.Code != 0 {
 		return "", "", fmt.Errorf("access_token 刷新被拒 (ret=%d, code=%d, msg=%s)", answer.Ret, answer.Code, answer.Msg)
@@ -252,8 +263,8 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 		for _, ck := range resp.Cookies() {
 			cookies = append(cookies, ck.Name)
 		}
-		return "", "", fmt.Errorf("刷新响应未返回新 access_token (ret=%d code=%d cookies=%v body=%.400s)",
-			answer.Ret, answer.Code, cookies, string(data))
+		return "", "", fmt.Errorf("刷新响应未返回新 access_token (ret=%d code=%d cookies=%v)",
+			answer.Ret, answer.Code, cookies)
 	}
 	nextRefresh := answer.UserInfo.RefreshToken
 	if nextRefresh == "" {
