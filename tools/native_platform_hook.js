@@ -86,9 +86,9 @@ function resolveTarget(raw) {
 // readCString(8) returns "windows\xEF" and would defeat the precheck.
 function readLiteral(base) {
     return attempt(() => {
-        const raw = base.add(RVA_PLATFORM_LITERAL).readByteArray(LITERAL_LEN);
+        const adr = base.add(RVA_PLATFORM_LITERAL);
         let out = '';
-        for (let i = 0; i < LITERAL_LEN; i++) out += String.fromCharCode(raw[i]);
+        for (let i = 0; i < LITERAL_LEN; i++) out += String.fromCharCode(adr.add(i).readU8());
         return out;
     }) || '';
 }

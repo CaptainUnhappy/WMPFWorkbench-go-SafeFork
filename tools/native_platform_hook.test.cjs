@@ -46,6 +46,7 @@ function fakeWorld(initial) {
       for (let i = 0; i < n; i++) out.push(bytes.get(this.addr + i) || 0);
       return out;
     }
+    readU8() { return bytes.get(this.addr) || 0; }
     writeByteArray(arr) {
       arr.forEach((b, i) => bytes.set(this.addr + i, b));
     }
