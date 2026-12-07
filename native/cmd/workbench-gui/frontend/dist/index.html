@@ -647,7 +647,13 @@ function renderAccounts(login) {
     if (avatarRef) {
       api.Avatar(avatarRef).then(src => {
         if (state.avatarRef !== avatarRef || !src) return;
-        box.innerHTML = `<img alt="" src="${src}" style="width:58px;height:58px;object-fit:cover">`;
+        const safeSrc = String(src).trim();
+        if (!/^(data:image\/[a-z0-9.+-]+;base64,|https?:\/\/)/i.test(safeSrc)) return;
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = safeSrc;
+        img.style.cssText = 'width:58px;height:58px;object-fit:cover';
+        box.replaceChildren(img);
       }).catch(() => {});
     }
   }
@@ -935,10 +941,18 @@ async function createQR() {
     const value = await api.QRCreate();
     if (gen !== state.qrGen) return;
     state.qr = value; state.qrState = 'pending';
-    const src = String(value.image_base64 || '');
+    const rawSrc = String(value.image_base64 || '').trim();
+    const imgSrc = rawSrc.startsWith('data:') ? rawSrc : 'data:image/png;base64,' + rawSrc;
     const box = $('qrBox');
     box.classList.remove('scanned', 'done', 'failed');
-    box.innerHTML = `<img alt="二维码" src="${src.startsWith('data:') ? src : 'data:image/png;base64,' + src}">`;
+    if (/^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(imgSrc)) {
+      const img = document.createElement('img');
+      img.alt = '二维码';
+      img.src = imgSrc;
+      box.replaceChildren(img);
+    } else {
+      box.textContent = '二维码图片格式无效';
+    }
     $('qrStatus').textContent = QR_STATUS.pending;
     logAppend('新二维码已生成，等待微信扫描');
     status('等待微信扫描');
@@ -949,9 +963,10 @@ async function createQR() {
     $('qrStatus').textContent = '二维码生成失败：' + String(error);
     logAppend('二维码生成失败：' + error);
     status('二维码生成失败');
+  } finally {
+    $('qrCreate').textContent = '刷新二维码';
+    $('qrCreate').disabled = false;
   }
-  $('qrCreate').textContent = '刷新二维码';
-  $('qrCreate').disabled = false;
 }
 
 async function pollQR(gen, session) {

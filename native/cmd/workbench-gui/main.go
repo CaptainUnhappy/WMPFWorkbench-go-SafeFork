@@ -1061,15 +1061,42 @@ func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 // start, the default browser opens the CDP discovery page instead.
 // OpenDebuggerResult keeps the original OpenDebugger binding intact while
 // telling the UI when DevTools fell back to the raw CDP target list.
+func cdpFallbackListURL(endpoint string) string {
+	trimmed := strings.TrimSpace(endpoint)
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "ws://" + trimmed
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+		return "http://" + u.Host + "/json/list"
+	}
+	host := strings.TrimPrefix(strings.TrimPrefix(endpoint, "ws://"), "wss://")
+	if i := strings.IndexByte(host, '/'); i >= 0 {
+		host = host[:i]
+	}
+	return "http://" + host + "/json/list"
+}
+
+func safeHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
+}
+
 func (b *Backend) OpenDebuggerResult(target string) (map[string]any, error) {
+	target = strings.TrimSpace(target)
 	endpoint := cdpEndpointFromTarget(target)
 	if endpoint == "" {
+		if !safeHTTPURL(target) {
+			return nil, fmt.Errorf("拒绝打开非 HTTP(S) 调试目标：%q", target)
+		}
 		runtime.BrowserOpenURL(b.ctx, target)
 		return map[string]any{"ok": true, "fallback": false, "url": target}, nil
 	}
 	frontend, err := b.devtoolsFrontendURL(endpoint)
 	if err != nil {
-		fallbackURL := "http://" + endpoint + "/json/list"
+		fallbackURL := cdpFallbackListURL(endpoint)
 		b.logf("DevTools 前端服务未启动：%v；已改为打开 CDP 目标列表。可查看错误中的前端日志定位原因。", err)
 		runtime.BrowserOpenURL(b.ctx, fallbackURL)
 		return map[string]any{"ok": true, "fallback": true, "url": fallbackURL, "reason": err.Error()}, nil

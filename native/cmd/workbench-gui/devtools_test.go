@@ -67,3 +67,24 @@ func TestCDPEndpointFromTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenDebuggerResultRejectsNonHTTPTargetsAndBuildsCleanFallback(t *testing.T) {
+	b := &Backend{}
+	for _, bad := range []string{
+		`C:\Windows\System32\calc.exe`,
+		`\\attacker\share\payload.exe`,
+		`file:///C:/Windows/win.ini`,
+		`javascript:alert(1)`,
+		``,
+	} {
+		if _, err := b.OpenDebuggerResult(bad); err == nil {
+			t.Fatalf("OpenDebuggerResult(%q) must reject non-HTTP(S) target", bad)
+		}
+	}
+	if got := cdpFallbackListURL("ws://127.0.0.1:62000/devtools/page/abc"); got != "http://127.0.0.1:62000/json/list" {
+		t.Fatalf("cdpFallbackListURL=%q", got)
+	}
+	if got := cdpFallbackListURL("127.0.0.1:62000"); got != "http://127.0.0.1:62000/json/list" {
+		t.Fatalf("cdpFallbackListURL=%q", got)
+	}
+}

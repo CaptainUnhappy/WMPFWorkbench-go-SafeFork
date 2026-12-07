@@ -14,7 +14,7 @@
       .replace(/(&quot;(?:\\.|[^&])*?&quot;)(\s*:)/g, '<span class="json-key">$1</span>$2')
       .replace(/:\s*(&quot;.*?&quot;)/g, ': <span class="json-string">$1</span>')
       .replace(/\b(true|false|null)\b/g, '<span class="json-bool">$1</span>')
-      .replace(/\b(-?\d+(?:\.\d+)?)\b/g, '<span class="json-num">$1</span>');
+      .replace(/(^|[^&#\w])(-?\d+(?:\.\d+)?)\b/g, '$1<span class="json-num">$2</span>');
   }
   function size(value) {
     if (value == null) return 0;
@@ -45,7 +45,7 @@
     if (call && call.error) return {label: '失败', cls: 'high', code};
     return {label: '成功', cls: 'ok', code};
   }
-  function duration(call) { return call && call.durationMs != null ? call.durationMs + ' ms' : '—'; }
+  function duration(call) { return call && call.durationMs != null ? esc(String(call.durationMs)) + ' ms' : '—'; }
   function valueText(value) {
     if (value == null) return '';
     return typeof value === 'string' ? value : pretty(value);
@@ -171,10 +171,11 @@
       document.getElementById('dynReqSize').textContent = formatSize(size(requestText));
     });
     modal.querySelector('[data-send]').addEventListener('click', async event => {
+      const sendBtn = event.currentTarget;
       const text = document.getElementById('dynCaptureRequest').value;
       const data = options.parseRequest ? options.parseRequest(text) : c.parseObject(text, 'dynCaptureHint');
       if (!data) { c.out('dynCaptureHint', '请求包格式不正确'); return; }
-      c.setBusy(event.currentTarget, true);
+      c.setBusy(sendBtn, true);
       try {
         const result = await options.onSend(data);
         const response = (result && result.response) || result || {};
@@ -185,7 +186,7 @@
         document.getElementById('dynCaptureHint').textContent = '已发送 · 请求 ' + formatSize(size(sentText)) + ' · 响应 ' + formatSize(size(responseText));
         document.getElementById('dynCaptureStatus').textContent = response && response.ok === false ? '发送失败' : '已发送';
         document.getElementById('dynCaptureStatus').className = 'dynamic-badge ' + (response && response.ok === false ? 'high' : 'on');
-      } finally { c.setBusy(event.currentTarget, false); }
+      } finally { c.setBusy(sendBtn, false); }
     });
     const status = statusInfo(options.call || {});
     const badge = document.getElementById('dynCaptureStatus');
