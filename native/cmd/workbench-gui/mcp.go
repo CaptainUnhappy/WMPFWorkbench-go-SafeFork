@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
@@ -84,19 +82,9 @@ func serveMCP(ctx context.Context, service *core.Service, transport string, port
 		if bind != "127.0.0.1" && bind != "0.0.0.0" {
 			return fmt.Errorf("invalid mcp_bind: %s", bind)
 		}
-		token := config.String(values, "mcp_token")
-		if token == "" {
-			// Mirror loginsvc: mint and persist a token on first run so a fresh
-			// default config can start the HTTP MCP endpoint instead of failing
-			// with "desktop MCP access token missing".
-			var raw [32]byte
-			if _, randErr := rand.Read(raw[:]); randErr != nil {
-				return randErr
-			}
-			token = base64.RawURLEncoding.EncodeToString(raw[:])
-			if _, updateErr := service.Config.Update(context.Background(), map[string]any{"mcp_token": token}); updateErr != nil {
-				return updateErr
-			}
+		token, tokErr := service.Config.EnsureToken(context.Background(), "mcp_token")
+		if tokErr != nil {
+			return tokErr
 		}
 		stop := make(chan struct{}, 1)
 		handler, err := mcpserver.HTTP(service, server, token, func() {

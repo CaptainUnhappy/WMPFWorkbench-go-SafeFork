@@ -64,10 +64,21 @@ type Backend struct {
 	loginState    string // last account-state signature; avoids log spam every 5s
 	bundleError   string
 
+	devtoolsMu       sync.Mutex
 	devtoolsFrontend *exec.Cmd
+	devtoolsExited   chan struct{}
 	devtoolsPort     string
 	devtoolsProfile  string
 	devtoolsLog      string
+}
+
+func (b *Backend) Shutdown(_ context.Context) {
+	b.stopMCP()
+	b.devtoolsMu.Lock()
+	b.mu.Lock()
+	b.stopDevtoolsFrontendLocked()
+	b.mu.Unlock()
+	b.devtoolsMu.Unlock()
 }
 
 func (b *Backend) Startup(ctx context.Context) {
@@ -286,8 +297,12 @@ func (b *Backend) Config() map[string]any {
 	}
 	hide, _ := values["hide_miniapp_window"].(bool)
 	enabled, _ := values["mcp_enabled"].(bool)
-	login, _ := values["login_port"].(float64)
-	mcpPort, _ := values["mcp_port"].(float64)
+	androidMode := true
+	if raw, ok := values["android_mode"].(bool); ok {
+		androidMode = raw
+	}
+	login := config.Int(values, "login_port")
+	mcpPort := config.Int(values, "mcp_port")
 	selected, _ := values["selected_account"].(string)
 	bind, _ := values["mcp_bind"].(string)
 	if bind == "" {
@@ -295,9 +310,10 @@ func (b *Backend) Config() map[string]any {
 	}
 	return map[string]any{
 		"hide_miniapp_window": hide,
+		"android_mode":        androidMode,
 		"mcp_enabled":         enabled,
-		"login_port":          int(login),
-		"mcp_port":            int(mcpPort),
+		"login_port":          login,
+		"mcp_port":            mcpPort,
 		"mcp_bind":            bind,
 		"selected_account":    selected,
 	}
@@ -862,6 +878,13 @@ func (b *Backend) GlobalTools(enabled bool) (map[string]any, error) {
 	if _, err := b.svc.Config.Update(b.ctx, map[string]any{"mcp_enabled": enabled}); err != nil {
 		return nil, err
 	}
+	if !b.skipMCP {
+		if enabled {
+			b.startMCP()
+		} else {
+			b.stopMCP()
+		}
+	}
 	b.logf("MCP 总开关：%v", enabled)
 	return b.Config(), nil
 }
@@ -978,15 +1001,33 @@ func verifyDevtoolsFrontend(port string) error {
 	return nil
 }
 
+func processAlive(exited <-chan struct{}) bool {
+	if exited == nil {
+		return false
+	}
+	select {
+	case <-exited:
+		return false
+	default:
+		return true
+	}
+}
+
 func (b *Backend) stopDevtoolsFrontendLocked() {
-	if b.devtoolsFrontend != nil && b.devtoolsFrontend.Process != nil && b.devtoolsFrontend.ProcessState == nil {
+	if b.devtoolsFrontend != nil && b.devtoolsFrontend.Process != nil && processAlive(b.devtoolsExited) {
 		pid := strconv.Itoa(b.devtoolsFrontend.Process.Pid)
 		_ = exec.Command("taskkill", "/PID", pid, "/T", "/F").Run()
+		if b.devtoolsExited != nil {
+			select {
+			case <-b.devtoolsExited:
+			case <-time.After(2 * time.Second):
+			}
+		}
 	}
 	if b.devtoolsProfile != "" {
 		_ = os.RemoveAll(b.devtoolsProfile)
 	}
-	b.devtoolsFrontend, b.devtoolsPort, b.devtoolsProfile, b.devtoolsLog = nil, "", "", ""
+	b.devtoolsFrontend, b.devtoolsExited, b.devtoolsPort, b.devtoolsProfile, b.devtoolsLog = nil, nil, "", "", ""
 }
 
 // devtoolsFrontendURL starts a short-lived headless Chromium with an isolated
@@ -1000,10 +1041,13 @@ func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 		// the program's scripts without an extra browser-level target picker.
 		return "http://127.0.0.1:" + port + "/devtools/inspector.html?ws=" + queryEndpoint
 	}
+	b.devtoolsMu.Lock()
+	defer b.devtoolsMu.Unlock()
+
 	b.mu.Lock()
-	cmd, port, profile := b.devtoolsFrontend, b.devtoolsPort, b.devtoolsProfile
+	cmd, exited, port, profile := b.devtoolsFrontend, b.devtoolsExited, b.devtoolsPort, b.devtoolsProfile
 	b.mu.Unlock()
-	if cmd != nil && cmd.ProcessState == nil && port != "" && profile != "" && verifyDevtoolsFrontend(port) == nil {
+	if cmd != nil && processAlive(exited) && port != "" && profile != "" && verifyDevtoolsFrontend(port) == nil {
 		return frontendURL(port), nil
 	}
 
@@ -1028,19 +1072,29 @@ func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 	portFile := filepath.Join(profile, "DevToolsActivePort")
 	cmd = exec.Command(browser, "--headless=new", "--disable-gpu", "--no-first-run",
 		"--no-default-browser-check", "--user-data-dir="+profile, "--lang=zh-CN",
-		"--remote-debugging-port=0", "--remote-allow-origins=*", "about:blank")
+		"--remote-debugging-port=0", "about:blank")
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		_ = os.RemoveAll(profile)
 		return "", err
 	}
-	go func() { _ = cmd.Wait(); _ = logFile.Close() }()
+	exited = make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		_ = logFile.Close()
+		close(exited)
+	}()
+	// Record immediately so a startup timeout actually terminates and cleans up
+	// the newly spawned process and temporary profile.
+	b.mu.Lock()
+	b.devtoolsFrontend, b.devtoolsExited, b.devtoolsPort, b.devtoolsProfile, b.devtoolsLog = cmd, exited, "", profile, logPath
+	b.mu.Unlock()
 
 	deadline := time.Now().Add(20 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
-		if cmd.ProcessState != nil {
+		if !processAlive(exited) {
 			break
 		}
 		port, err = readDevtoolsPort(portFile)
@@ -1057,7 +1111,7 @@ func (b *Backend) devtoolsFrontendURL(endpoint string) (string, error) {
 		return "", fmt.Errorf("DevTools 前端服务启动失败，日志：%s", logPath)
 	}
 	b.mu.Lock()
-	b.devtoolsFrontend, b.devtoolsPort, b.devtoolsProfile, b.devtoolsLog = cmd, port, profile, logPath
+	b.devtoolsPort = port
 	b.mu.Unlock()
 	return frontendURL(port), nil
 }
@@ -1272,8 +1326,9 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		OnStartup: backend.Startup,
-		Bind:      []any{backend},
+		OnStartup:  backend.Startup,
+		OnShutdown: backend.Shutdown,
+		Bind:       []any{backend},
 		OnDomReady: func(ctx context.Context) {
 			exe, _ := os.Executable()
 			go func() {

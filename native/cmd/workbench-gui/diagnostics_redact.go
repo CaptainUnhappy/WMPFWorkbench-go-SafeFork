@@ -7,7 +7,7 @@ import (
 
 // Keys are matched case-insensitively and with an optional underscore, so
 // snake_case, camelCase and PascalCase spellings are all covered.
-const diagnosticKeyAlternation = `signature|sign|access_?token|refresh_?token|token|session_?key|app_?session_?key|auto_?auth_?key|login_?buffer|union_?id|open_?id|session_?id|uin|cookie|authorization`
+const diagnosticKeyAlternation = `signature|sign|access_?token|refresh_?token|mcp_?token|login_?token|dump_?admin_?key|admin_?key|api_?key|app_?secret|secret|password|pass_?ticket|ticket|token|session_?key|app_?session_?key|auto_?auth_?key|login_?buffer|union_?id|open_?id|session_?id|wxsid|wxuin|uin|cookie|authorization`
 
 var diagnosticSecretPatterns = []struct {
 	re   *regexp.Regexp
@@ -28,6 +28,7 @@ var diagnosticSecretPatterns = []struct {
 
 var diagnosticUserPathPlain = regexp.MustCompile(`(?i)([A-Za-z]:\\Users\\)[^\\/\s,"']+`)
 var diagnosticUserPathEscaped = regexp.MustCompile(`(?i)([A-Za-z]:\\\\Users\\\\)[^\\/\s,"']+`)
+var diagnosticUserPathSlash = regexp.MustCompile(`(?i)([A-Za-z]:/Users/)[^\\/\s,"']+`)
 
 // redactDiagnosticPath removes local path variants without depending on the
 // case used by the producer (Windows paths are case-insensitive on disk).
@@ -35,7 +36,11 @@ func redactDiagnosticPath(text, path, marker string) string {
 	if path == "" {
 		return text
 	}
-	for _, variant := range []string{path, strings.ReplaceAll(path, `\`, `\\`)} {
+	for _, variant := range []string{
+		path,
+		strings.ReplaceAll(path, `\`, `\\`),
+		strings.ReplaceAll(path, `\`, `/`),
+	} {
 		if variant == "" {
 			continue
 		}
@@ -60,5 +65,6 @@ func redactDiagnosticText(text, root, temp string) string {
 	text = redactDiagnosticPath(text, temp, "<TEMP>")
 	text = diagnosticUserPathPlain.ReplaceAllString(text, `${1}<USER>`)
 	text = diagnosticUserPathEscaped.ReplaceAllString(text, `${1}<USER>`)
+	text = diagnosticUserPathSlash.ReplaceAllString(text, `${1}<USER>`)
 	return text
 }

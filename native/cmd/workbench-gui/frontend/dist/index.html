@@ -1247,9 +1247,16 @@ function visibleToolNames() {
 // 搜索是异步的：后端立刻返回 task_id，结果通过 search:result 事件送回，
 // 这样微信搜索（可能要换票，最长 30s）不会卡住界面。
 const searchWaiters = new Map();
+const earlySearchResults = new Map();
 function awaitSearchResult(taskId, timeoutMs) {
   return new Promise(resolve => {
     if (!taskId) { resolve({ error: '搜索任务创建失败' }); return; }
+    if (earlySearchResults.has(taskId)) {
+      const early = earlySearchResults.get(taskId);
+      earlySearchResults.delete(taskId);
+      resolve(early);
+      return;
+    }
     searchWaiters.set(taskId, resolve);
     setTimeout(() => {
       if (searchWaiters.has(taskId)) {
@@ -1261,9 +1268,16 @@ function awaitSearchResult(taskId, timeoutMs) {
 }
 if (window.runtime && typeof window.runtime.EventsOn === 'function') {
   window.runtime.EventsOn('search:result', msg => {
-    if (!msg) return;
+    if (!msg || !msg.task_id) return;
     const done = searchWaiters.get(msg.task_id);
-    if (done) { searchWaiters.delete(msg.task_id); done(msg); }
+    if (done) {
+      searchWaiters.delete(msg.task_id);
+      done(msg);
+      return;
+    }
+    // Cache/offline searches can emit before api.Search() resolves on the JS side.
+    earlySearchResults.set(msg.task_id, msg);
+    setTimeout(() => earlySearchResults.delete(msg.task_id), 30000);
   });
 }
 $('searchBtn').addEventListener('click', async () => {

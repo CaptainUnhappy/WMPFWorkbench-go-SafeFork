@@ -89,7 +89,11 @@ func (b *Backend) exportDiagnostics() (string, error) {
 		return "", fmt.Errorf("服务尚未初始化，暂时无法导出诊断日志")
 	}
 	root := b.svc.Paths.Root
-	dir, failure, err := findLatestFailedSession(root)
+	dataDir := b.svc.Paths.Data
+	if dataDir == "" {
+		dataDir = filepath.Join(root, "data")
+	}
+	dir, failure, err := findLatestFailedSessionIn(dataDir)
 	if err != nil {
 		b.logErr("导出诊断日志", err, "")
 		return "", err
@@ -162,7 +166,11 @@ func diagnosticRankNewer(candidate, best diagnosticSessionRank) bool {
 }
 
 func findLatestFailedSession(root string) (string, map[string]any, error) {
-	base := filepath.Join(root, "data", "desktop", "sessions")
+	return findLatestFailedSessionIn(filepath.Join(root, "data"))
+}
+
+func findLatestFailedSessionIn(dataDir string) (string, map[string]any, error) {
+	base := filepath.Join(dataDir, "desktop", "sessions")
 	dirs, err := os.ReadDir(base)
 	if err != nil {
 		return "", nil, fmt.Errorf("未找到会话目录：%w", err)
@@ -584,7 +592,7 @@ AppID：%s
 }
 
 func readDiagnosticFile(path string, limit int64) ([]byte, bool, error) {
-	st, err := os.Stat(path)
+	st, err := os.Lstat(path)
 	if err != nil {
 		return nil, false, err
 	}
