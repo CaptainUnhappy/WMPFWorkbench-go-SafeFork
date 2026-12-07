@@ -15,12 +15,14 @@ func TestPlatformSpoofInstallAddsAndEvaluatesScript(t *testing.T) {
 	if len(cdp.methods) != 2 || cdp.methods[0] != "Page.addScriptToEvaluateOnNewDocument" || cdp.methods[1] != "Runtime.evaluate" {
 		t.Fatalf("unexpected CDP methods: %v", cdp.methods)
 	}
-	for _, want := range []string{"getSystemInfoSync", "getDeviceInfo", "getSystemInfoAsync", "getPlatform", "__wmpfPlatformSpoof"} {
+	for _, want := range []string{"getSystemInfoSync", "getDeviceInfo", "getSystemInfoAsync", "__wmpfPlatformSpoof"} {
 		if !strings.Contains(platformSpoofSource, want) {
 			t.Fatalf("platformSpoofSource missing %q", want)
 		}
 	}
-	if strings.Contains(platformSpoofSource, "__wxConfig") {
-		t.Fatal("platformSpoofSource must not touch __wxConfig")
+	for _, forbid := range []string{"__wxConfig", "getPlatform"} {
+		if strings.Contains(platformSpoofSource, forbid) {
+			t.Fatalf("platformSpoofSource must not touch %q", forbid)
+		}
 	}
 }

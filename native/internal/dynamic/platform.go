@@ -7,19 +7,25 @@ import (
 )
 
 // platformSpoofSource overrides the miniapp-facing platform getters
-// (wx.getSystemInfoSync, wx.getDeviceInfo, wx.getSystemInfo,
-// wx.getSystemInfoAsync, and renderer wx.getPlatform) without touching
-// __wxConfig.platform.
+// (wx.getSystemInfoSync, wx.getDeviceInfo, wx.getSystemInfo, and
+// wx.getSystemInfoAsync) without touching __wxConfig.platform or the renderer's
+// internal wx.getPlatform().
 //
 // Why this layer is needed alongside native_platform_hook.js:
-// WAServiceMainContext.js module 7166 unconditionally overwrites
-// `res.platform = __wxConfig.platform` after the native getSystemInfo JSAPI
-// returns. Changing __wxConfig.platform itself breaks 67 isAndroid branches
-// inside the PC base library (most fatally routing wx.request / loadFontFace to
-// createRequestTaskAsync / createDownloadTaskAsync, which do not exist in
-// WAPCAdapterAppIndex.js). Keeping __wxConfig.platform === "windows" and
-// rewriting the platform property at the miniapp-facing wx boundary gives
-// miniapps "android" while keeping the base library 100% on its PC path.
+// 1. WAServiceMainContext.js module 7166 unconditionally overwrites
+//    `res.platform = __wxConfig.platform` after the native getSystemInfo JSAPI
+//    returns. Changing __wxConfig.platform itself breaks 67 isAndroid branches
+//    inside the PC base library (most fatally routing wx.request / loadFontFace to
+//    createRequestTaskAsync / createDownloadTaskAsync, which do not exist in
+//    WAPCAdapterAppIndex.js).
+// 2. Renderer page-frame.html (WAWebview.js) calls its internal wx.getPlatform()
+//    to decide whether <cover-view>/<cover-image> stay on PC Web DOM or switch
+//    to Android native overlay views (insertTextView / insertImageView with
+//    visibility:hidden on DOM). WMPF PC does not render relative cover-image
+//    assets or forward clicks on Android native cover views, breaking custom
+//    tabBars (e.g. wx9a37122ec59dd75a). Leaving wx.getPlatform() on "windows"
+//    keeps all renderer components on working PC DOM while miniapp logic still
+//    sees "android" from getSystemInfo*/getDeviceInfo.
 const platformSpoofSource = `((initialTarget) => {
   const state = globalThis.__wmpfPlatformSpoof || (globalThis.__wmpfPlatformSpoof = {installed:true, target:'', patched:0});
   state.target = String(initialTarget || '');
@@ -78,16 +84,6 @@ const platformSpoofSource = `((initialTarget) => {
           return ret.then(res => applyPlatform(res, getT()));
         }
         return ret;
-      };
-    }
-    if (typeof wx.getPlatform === 'function') {
-      const orig = wx.getPlatform.bind(wx);
-      overrides.getPlatform = function(...args) {
-        const res = orig(...args);
-        const t = getT();
-        if (!t) return res;
-        if (typeof res === 'string') return t;
-        return applyPlatform(res, t);
       };
     }
     const names = Object.keys(overrides);
