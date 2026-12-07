@@ -78,7 +78,7 @@
   },
   {
     "name": "launch",
-    "description": "独立启动或二跳启动小程序。\n\nappid 必填。已收录 appid 可本地直接启动；未收录 appid 会自动走 two_hop，通过本地跳板小程序下载并打开目标。\nwait_ready=true 会等待目标 devtools.Start + setup；restart_on_failure 可对可恢复失败自动重启一次。\n二跳目标完成后，用 runtime_status 或 package.resolve 查看 active_appid 和本地包来源。",
+    "description": "独立启动或二跳启动小程序。\n\nappid 必填。已收录 appid 可本地直接启动；未收录 appid 会自动走 two_hop，通过本地跳板小程序下载并打开目标。\nwait_ready=true 会等待目标 devtools.Start + setup；restart_on_failure 可对可恢复失败自动重启一次。\n二跳目标完成后，用 runtime_status 或 package.resolve 查看 active_appid 和本地包来源。\n\nandroid_mode 与 GUI「搜索与打开」的「以安卓模式打开」勾选框是同一个持久开关：默认开启，小程序侧看到 platform=android（用于绕过手机端限制），关掉则恢复 windows。省略该参数时沿用已保存的选择。",
     "inputSchema": {
       "properties": {
         "appid": {
@@ -138,6 +138,19 @@
           "type": "string",
           "description": "跳板小程序 AppID",
           "title": "跳板 AppID"
+        },
+        "android_mode": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "以安卓模式打开",
+          "description": "与 GUI「搜索与打开」里的勾选框同一个开关：true 让小程序看到 platform=android（绕过手机端限制），false 保持 windows。省略时沿用已保存的配置；全新安装默认 true。传值会同时写回配置，后续不传也保持一致。"
         }
       },
       "required": [

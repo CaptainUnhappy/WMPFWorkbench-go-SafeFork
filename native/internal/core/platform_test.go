@@ -3,8 +3,72 @@ package core
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
+
+	"wmpfworkbench/internal/config"
 )
+
+func newTestService(t *testing.T) *Service {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("TEMP", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TMPDIR", dir)
+	return &Service{Config: config.New(filepath.Join(dir, "config.json"))}
+}
+
+// The product default is "android": a fresh install has no android_mode key and
+// the GUI checkbox ships checked, so a launch without any prior setting must
+// still report a mobile platform.
+func TestAndroidModeDefaultsOn(t *testing.T) {
+	s := newTestService(t)
+	if !s.androidModeEnabled() {
+		t.Fatal("android mode must default to on when the key is absent")
+	}
+	s.syncAndroidMode(context.Background())
+	if got := platformRawFlag(); got != "android" {
+		t.Fatalf("flag after default sync=%q want android", got)
+	}
+	if platformTargetFromFlag() != "android" {
+		t.Fatal("spoof target should be android by default")
+	}
+}
+
+func TestAndroidModeOffFromConfig(t *testing.T) {
+	s := newTestService(t)
+	if _, err := s.Config.Update(context.Background(), map[string]any{"android_mode": false}); err != nil {
+		t.Fatal(err)
+	}
+	if s.androidModeEnabled() {
+		t.Fatal("android mode should follow the config value")
+	}
+	s.syncAndroidMode(context.Background())
+	if got := platformRawFlag(); got != "0" {
+		t.Fatalf("flag after disabling=%q want 0", got)
+	}
+	if platformTargetFromFlag() != "" {
+		t.Fatal("spoof target should be empty when disabled")
+	}
+}
+
+// platform.spoof must keep the durable switch in step with the runtime flag so
+// the GUI checkbox and later MCP launches agree.
+func TestPlatformSpoofUpdatesConfig(t *testing.T) {
+	s := newTestService(t)
+	if _, err := s.platformSpoof(context.Background(), platformArgs{Value: "off", HasValue: true}); err != nil {
+		t.Fatal(err)
+	}
+	if s.androidModeEnabled() {
+		t.Fatal("config should be false after value=off")
+	}
+	if _, err := s.platformSpoof(context.Background(), platformArgs{Value: "android", HasValue: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.androidModeEnabled() {
+		t.Fatal("config should be true after value=android")
+	}
+}
 
 func TestPlatformEffectiveMapping(t *testing.T) {
 	cases := map[string]string{

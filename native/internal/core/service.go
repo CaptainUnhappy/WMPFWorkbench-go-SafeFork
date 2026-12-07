@@ -521,13 +521,18 @@ func New(p app.Paths) *Service {
 	})
 	runtimeManager.OnSetup = func(ctx context.Context, appid string) {
 		defer func() { _ = recover() }()
+		// Apply the android-mode switch before the wrapper is installed, so a
+		// fresh session starts on the value the GUI checkbox / config carries.
+		svc.syncAndroidMode(ctx)
 		if svc.Dynamic != nil {
-			_, _ = svc.Dynamic.PlatformSpoofInstall(ctx, platformTargetFromFlag())
 			_, _ = svc.Dynamic.UserscriptReloadFor(ctx, appid)
 			_, _ = svc.Dynamic.CloudInstall(ctx)
 			_, _ = svc.Dynamic.WxapiCapture(ctx, map[string]any{"request": true, "storage": true, "bridge": true})
 		}
 	}
+	// Materialise the default switch (ON) once at startup so a launch that never
+	// touches the GUI, e.g. a bare MCP client, still opens applets as Android.
+	svc.syncAndroidMode(context.Background())
 	svc.BridgeAppID = config.String(cv, "bridge_appid")
 	if svc.BridgeAppID == "" {
 		svc.BridgeAppID = "wx1644df8e4fe6f725"
@@ -1069,6 +1074,14 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			hide = &b
 		}
 		hop.UserHideWindow = userHide
+		// android_mode comes from the GUI checkbox or an explicit MCP argument;
+		// when neither is present the persistent config value applies, whose
+		// product default is ON. Sync before the observer spawns so the native
+		// hook sees the right flag on its first poll.
+		if b, ok := args["android_mode"].(bool); ok && s.Config != nil {
+			_, _ = s.Config.Update(ctx, map[string]any{"android_mode": b})
+		}
+		s.syncAndroidMode(ctx)
 		if twoHop {
 			// Always keep the temporary bridge applet hidden while jumping; once the
 			// target applet becomes active, finishTwoHopWindow restores the target

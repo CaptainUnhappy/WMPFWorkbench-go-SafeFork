@@ -82,6 +82,42 @@ func platformTargetFromFlag() string {
 	return ""
 }
 
+// androidModeEnabled reports the product switch behind the GUI checkbox and the
+// MCP launch argument. A fresh install has no key and the product default is ON,
+// so applets open as Android unless someone explicitly turns it off.
+func (s *Service) androidModeEnabled() bool {
+	if s == nil || s.Config == nil {
+		return true
+	}
+	values, err := s.Config.Read()
+	if err != nil {
+		return true
+	}
+	if v, ok := values["android_mode"].(bool); ok {
+		return v
+	}
+	return true
+}
+
+// syncAndroidMode mirrors the switch into the native hook flag and the miniapp
+// JS wrapper. Safe to call repeatedly: the hook polls the flag, and re-evaluating
+// the wrapper only replaces its target.
+func (s *Service) syncAndroidMode(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	value := "0"
+	if s.androidModeEnabled() {
+		value = "android"
+	}
+	if err := os.WriteFile(platformFlagPath(), []byte(value), 0600); err != nil {
+		return
+	}
+	if s.Dynamic != nil {
+		_, _ = s.Dynamic.PlatformSpoofInstall(ctx, platformTargetFromFlag())
+	}
+}
+
 // platformSpoof implements the platform.spoof MCP tool. A bare call only reads
 // the switch, so reporting state never changes it.
 func (s *Service) platformSpoof(ctx context.Context, args platformArgs) (any, error) {
@@ -110,6 +146,11 @@ func (s *Service) platformSpoof(ctx context.Context, args platformArgs) (any, er
 	result["enabled"] = value == "android"
 	result["platform"] = platformEffective(value)
 	result["flag"] = value
+	// Keep the GUI checkbox and later MCP launches on the same value: the config
+	// key is the durable switch, the flag file is the runtime mirror.
+	if s != nil && s.Config != nil {
+		_, _ = s.Config.Update(ctx, map[string]any{"android_mode": value == "android"})
+	}
 	if s != nil && s.Dynamic != nil {
 		_, _ = s.Dynamic.PlatformSpoofInstall(ctx, platformTargetFromFlag())
 	}
