@@ -73,6 +73,15 @@ func validatePlatformArgs(args map[string]any) (platformArgs, error) {
 	return out, nil
 }
 
+// platformTargetFromFlag returns the spoof target ("android") when enabled or
+// "" when the switch is off.
+func platformTargetFromFlag() string {
+	if p := platformEffective(platformRawFlag()); p != "windows" {
+		return p
+	}
+	return ""
+}
+
 // platformSpoof implements the platform.spoof MCP tool. A bare call only reads
 // the switch, so reporting state never changes it.
 func (s *Service) platformSpoof(ctx context.Context, args platformArgs) (any, error) {
@@ -101,5 +110,8 @@ func (s *Service) platformSpoof(ctx context.Context, args platformArgs) (any, er
 	result["enabled"] = value == "android"
 	result["platform"] = platformEffective(value)
 	result["flag"] = value
+	if s != nil && s.Dynamic != nil {
+		_, _ = s.Dynamic.PlatformSpoofInstall(ctx, platformTargetFromFlag())
+	}
 	return result, nil
 }

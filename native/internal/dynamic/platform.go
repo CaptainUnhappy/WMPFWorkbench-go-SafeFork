@@ -1,0 +1,173 @@
+package dynamic
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+// platformSpoofSource overrides the miniapp-facing platform getters
+// (wx.getSystemInfoSync, wx.getDeviceInfo, wx.getSystemInfo,
+// wx.getSystemInfoAsync, and renderer wx.getPlatform) without touching
+// __wxConfig.platform.
+//
+// Why this layer is needed alongside native_platform_hook.js:
+// WAServiceMainContext.js module 7166 unconditionally overwrites
+// `res.platform = __wxConfig.platform` after the native getSystemInfo JSAPI
+// returns. Changing __wxConfig.platform itself breaks 67 isAndroid branches
+// inside the PC base library (most fatally routing wx.request / loadFontFace to
+// createRequestTaskAsync / createDownloadTaskAsync, which do not exist in
+// WAPCAdapterAppIndex.js). Keeping __wxConfig.platform === "windows" and
+// rewriting the platform property at the miniapp-facing wx boundary gives
+// miniapps "android" while keeping the base library 100% on its PC path.
+const platformSpoofSource = `((initialTarget) => {
+  const state = globalThis.__wmpfPlatformSpoof || (globalThis.__wmpfPlatformSpoof = {installed:true, target:'', patched:0});
+  state.target = String(initialTarget || '');
+  const seenWx = globalThis.__wmpfPlatformSeenWx || (globalThis.__wmpfPlatformSeenWx = new WeakSet());
+  const seenWin = globalThis.__wmpfPlatformSeenWin || (globalThis.__wmpfPlatformSeenWin = new WeakSet());
+  const getTarget = () => String((globalThis.__wmpfPlatformSpoof && globalThis.__wmpfPlatformSpoof.target) || '');
+
+  const applyPlatform = (res, target) => {
+    if (!target || !res || typeof res !== 'object') return res;
+    try {
+      res.platform = target;
+      if (res.platform === target) return res;
+    } catch (e) {}
+    try {
+      const clone = Object.assign({}, res);
+      clone.platform = target;
+      return clone;
+    } catch (e) {
+      return res;
+    }
+  };
+
+  const patchWx = (wx, getT) => {
+    if (!wx || typeof wx !== 'object' || seenWx.has(wx)) return false;
+    seenWx.add(wx);
+    for (const syncName of ['getSystemInfoSync', 'getDeviceInfo']) {
+      if (typeof wx[syncName] !== 'function') continue;
+      const orig = wx[syncName].bind(wx);
+      try {
+        wx[syncName] = function(...args) {
+          return applyPlatform(orig(...args), getT());
+        };
+      } catch (e) {}
+    }
+    for (const asyncName of ['getSystemInfo', 'getSystemInfoAsync']) {
+      if (typeof wx[asyncName] !== 'function') continue;
+      const orig = wx[asyncName].bind(wx);
+      try {
+        wx[asyncName] = function(opts, ...rest) {
+          const t = getT();
+          if (!t) return orig(opts, ...rest);
+          if (opts && typeof opts === 'object') {
+            const wrapped = Object.assign({}, opts);
+            if (typeof opts.success === 'function') {
+              wrapped.success = function(res, ...more) { return opts.success.call(this, applyPlatform(res, getT()), ...more); };
+            }
+            if (typeof opts.complete === 'function') {
+              wrapped.complete = function(res, ...more) { return opts.complete.call(this, applyPlatform(res, getT()), ...more); };
+            }
+            const ret = orig(wrapped, ...rest);
+            if (ret && typeof ret.then === 'function') {
+              return ret.then(res => applyPlatform(res, getT()));
+            }
+            return ret;
+          }
+          const ret = orig(opts, ...rest);
+          if (ret && typeof ret.then === 'function') {
+            return ret.then(res => applyPlatform(res, getT()));
+          }
+          return ret;
+        };
+      } catch (e) {}
+    }
+    if (typeof wx.getPlatform === 'function') {
+      const orig = wx.getPlatform.bind(wx);
+      try {
+        wx.getPlatform = function(...args) {
+          const res = orig(...args);
+          const t = getT();
+          if (!t) return res;
+          if (typeof res === 'string') return t;
+          return applyPlatform(res, t);
+        };
+      } catch (e) {}
+    }
+    state.patched++;
+    return true;
+  };
+
+  const installOnWindow = (w) => {
+    try {
+      if (!w) return;
+      if (w !== globalThis) {
+        try {
+          if (w.__wmpfPlatformSpoof) w.__wmpfPlatformSpoof.target = state.target;
+          else w.__wmpfPlatformSpoof = {installed:true, target:state.target, patched:0};
+        } catch (e) {}
+      }
+      const getT = () => String((w.__wmpfPlatformSpoof ? w.__wmpfPlatformSpoof.target : state.target) || '');
+      if (w.wx) {
+        patchWx(w.wx, getT);
+      } else if (!seenWin.has(w) && !('wx' in w)) {
+        seenWin.add(w);
+        try {
+          let held;
+          Object.defineProperty(w, 'wx', {
+            configurable: true,
+            enumerable: true,
+            get() { return held; },
+            set(v) {
+              held = v;
+              if (v) patchWx(v, getT);
+            }
+          });
+        } catch (e) {}
+      }
+    } catch (e) {}
+  };
+
+  const visit = (w) => {
+    installOnWindow(w);
+    try {
+      const frames = w && w.document ? w.document.querySelectorAll('iframe') : [];
+      for (const f of frames) visit(f.contentWindow);
+    } catch (e) {}
+  };
+
+  visit(globalThis);
+
+  if (!state.observing && typeof MutationObserver === 'function' && globalThis.document) {
+    state.observing = true;
+    try {
+      const root = globalThis.document.documentElement || globalThis.document.body;
+      if (root) {
+        new MutationObserver(() => visit(globalThis)).observe(root, {childList: true, subtree: true});
+      }
+    } catch (e) {}
+    const delays = [50, 200, 600, 1500];
+    for (const ms of delays) setTimeout(() => visit(globalThis), ms);
+  }
+  return {installed: true, target: state.target, patched: state.patched};
+})(%s);`
+
+// PlatformSpoofInstall installs (or updates the target of) the miniapp-facing
+// platform spoofing wrapper. Passing "" disables spoofing while leaving the
+// hook dormant so toggling back on mid-session works without a relaunch.
+func (m *Manager) PlatformSpoofInstall(ctx context.Context, target string) (any, error) {
+	clean := strings.ToLower(strings.TrimSpace(target))
+	if clean == "windows" || clean == "0" || clean == "off" {
+		clean = ""
+	}
+	script := fmt.Sprintf(platformSpoofSource, jsString(clean))
+	if _, err := m.AddScript(ctx, script); err != nil {
+		return nil, err
+	}
+	value, err := m.Eval(ctx, script)
+	if err != nil {
+		return nil, err
+	}
+	return value, nil
+}

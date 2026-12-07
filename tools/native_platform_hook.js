@@ -47,10 +47,16 @@ const POLL_MS = 200;
 // `call 0x1813317f0`. Hooking at hookRva lets an instruction-level probe swap
 // context.rdx safely without touching .rdata or __wxConfig.platform.
 const SYSTEM_INFO_SITES = [
-    {name: 'sysinfo_c', leaRva: 0x264BF96, hookRva: 0x264BF9D},
-    {name: 'sysinfo_d', leaRva: 0x264DE1D, hookRva: 0x264DE24},
-    {name: 'sysinfo_e', leaRva: 0x273348B, hookRva: 0x2733492}
+    {name: 'sysinfo_c', leaRva: 0x264BF96, hookRva: 0x264BF9D, gatedBySiteC: true},
+    {name: 'sysinfo_d', leaRva: 0x264DE1D, hookRva: 0x264DE24, gatedBySiteC: false},
+    {name: 'sysinfo_e', leaRva: 0x273348B, hookRva: 0x2733492, gatedBySiteC: false}
 ];
+// Site C (0x264BF00) is shared by GetWXConfig() (return 0x25D3BCC) and the
+// three JSAPI handlers in common_js_api.cc (GetSystemInfo/Sync/Async). Only
+// spoof Site C when called from those three JSAPI handlers so __wxConfig stays
+// "windows" for the PC base library.
+const RVA_SITE_C_ENTRY = 0x264BF00;
+const SITE_C_JSAPI_RETURNS = [0x26A70AB, 0x26A75CB, 0x26A7AEB];
 const LEA_RDX_RIP_PREFIX = [0x48, 0x8D, 0x15];
 
 const SUPPORTED = {android: 'android'};
@@ -124,6 +130,7 @@ let activePtr = null;
 let lastFlagRaw = null;
 let lastError = '';
 const allocatedStrings = {};
+const siteCAllowedThreads = new Map();
 
 function getTargetPtr(value) {
     if (!value) return null;
@@ -145,14 +152,40 @@ function installSiteHooks(base) {
         }
     }
     literalAddr = base.add(RVA_PLATFORM_LITERAL);
+    const allowedReturns = SITE_C_JSAPI_RETURNS.map((rva) => base.add(rva));
+    try {
+        Interceptor.attach(base.add(RVA_SITE_C_ENTRY), {
+            onEnter: function () {
+                const tid = Process.getCurrentThreadId();
+                this._prevAllowed = siteCAllowedThreads.get(tid);
+                const ret = this.returnAddress;
+                let ok = false;
+                if (ret) {
+                    for (let i = 0; i < allowedReturns.length; i++) {
+                        if (ret.equals(allowedReturns[i])) { ok = true; break; }
+                    }
+                }
+                siteCAllowedThreads.set(tid, ok);
+            },
+            onLeave: function () {
+                const tid = Process.getCurrentThreadId();
+                if (this._prevAllowed === undefined) siteCAllowedThreads.delete(tid);
+                else siteCAllowedThreads.set(tid, this._prevAllowed);
+            }
+        });
+    } catch (e) {
+        return {ok: false, step: 'attach', found: 'sysinfo_c_entry', wanted: String(e)};
+    }
     for (let i = 0; i < SYSTEM_INFO_SITES.length; i++) {
         const site = SYSTEM_INFO_SITES[i];
         const target = base.add(site.hookRva);
+        const gated = site.gatedBySiteC;
         try {
             // Bare function argument => Frida instruction-level probe; safe
             // mid-function without modifying the return address on the stack.
             Interceptor.attach(target, function () {
                 if (!activePtr) return;
+                if (gated && siteCAllowedThreads.get(Process.getCurrentThreadId()) !== true) return;
                 if (this.context && this.context.rdx && this.context.rdx.equals(literalAddr)) {
                     this.context.rdx = activePtr;
                 }

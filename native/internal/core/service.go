@@ -522,6 +522,7 @@ func New(p app.Paths) *Service {
 	runtimeManager.OnSetup = func(ctx context.Context, appid string) {
 		defer func() { _ = recover() }()
 		if svc.Dynamic != nil {
+			_, _ = svc.Dynamic.PlatformSpoofInstall(ctx, platformTargetFromFlag())
 			_, _ = svc.Dynamic.UserscriptReloadFor(ctx, appid)
 			_, _ = svc.Dynamic.CloudInstall(ctx)
 			_, _ = svc.Dynamic.WxapiCapture(ctx, map[string]any{"request": true, "storage": true, "bridge": true})

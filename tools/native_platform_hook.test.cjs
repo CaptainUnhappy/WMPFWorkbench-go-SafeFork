@@ -1,8 +1,8 @@
 'use strict';
 // Logic test for tools/native_platform_hook.js. Stubs Frida's Process/Memory/
-// Interceptor/File/send so we can verify per-site instruction hooks, prechecks,
-// live toggle, and that the shared .rdata literal (used by __wxConfig) is never
-// mutated.
+// Interceptor/File/send so we can verify per-site instruction hooks, Site C
+// caller gating (GetWXConfig stays "windows", GetSystemInfo* reports "android"),
+// prechecks, live toggle, and that .rdata is never mutated.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -12,6 +12,11 @@ const vm = require('node:vm');
 const SOURCE = fs.readFileSync(path.join(__dirname, 'native_platform_hook.js'), 'utf8');
 const BASE = 0x7ff000000000;
 const LITERAL = BASE + 0xB1F15A6;
+const SITE_C_ENTRY = BASE + 0x264BF00;
+const RET_WXCONFIG = BASE + 0x25D3BCC;
+const RET_GET_SYSINFO = BASE + 0x26A70AB;
+const RET_GET_SYSINFO_SYNC = BASE + 0x26A75CB;
+const RET_GET_SYSINFO_ASYNC = BASE + 0x26A7AEB;
 const SITES = [
   {name: 'sysinfo_c', leaRva: 0x264BF96, hookRva: 0x264BF9D},
   {name: 'sysinfo_d', leaRva: 0x264DE1D, hookRva: 0x264DE24},
@@ -33,7 +38,7 @@ function fakeWorld(initial, opts = {}) {
 
   const files = new Map();
   const events = [];
-  const attaches = new Map(); // hookAddr -> callback
+  const attaches = new Map(); // hookAddr -> callback or {onEnter, onLeave}
   const allocs = new Map(); // addr -> string
   let nextAlloc = 0x20000000;
   let intervalFn = null;
@@ -56,12 +61,17 @@ function fakeWorld(initial, opts = {}) {
     Process: {
       id: 4242,
       environment: {},
+      getCurrentThreadId() { return 1001; },
       attachModuleObserver(observer) { context.__observer = observer; },
       enumerateModules() { return []; },
     },
     Interceptor: {
       attach(target, cb) {
-        assert.equal(typeof cb, 'function', 'mid-function hook must be an instruction-level function probe, not {onEnter}');
+        if (target.addr === SITE_C_ENTRY) {
+          assert.equal(typeof cb, 'object', 'function-entry hook should be {onEnter, onLeave}');
+        } else {
+          assert.equal(typeof cb, 'function', 'mid-function hook must be an instruction-level function probe');
+        }
         attaches.set(target.addr, cb);
       },
     },
@@ -100,6 +110,17 @@ function fakeWorld(initial, opts = {}) {
     installModule() { context.__observer.onAdded(mod); },
     poll() { intervalFn(); },
     setFlag(v) { files.set('C:\\temp\\wmpf-mobile-platform.flag', v); },
+    invokeSiteC(returnAddr, rdxAddr = LITERAL) {
+      const entry = attaches.get(SITE_C_ENTRY);
+      const probe = attaches.get(BASE + SITES[0].hookRva);
+      assert.ok(entry && probe, 'site C entry and probe must be attached');
+      const frame = {returnAddress: new Ptr(returnAddr)};
+      entry.onEnter.call(frame);
+      const ctx = {rdx: new Ptr(rdxAddr)};
+      probe.call({context: ctx});
+      entry.onLeave.call(frame);
+      return ctx.rdx.addr === LITERAL ? 'windows' : (allocs.get(ctx.rdx.addr) || ctx.rdx.toString());
+    },
     invokeSite(siteIndex, rdxAddr = LITERAL) {
       const cb = attaches.get(BASE + SITES[siteIndex].hookRva);
       assert.ok(cb, `site ${SITES[siteIndex].name} must be attached`);
@@ -110,34 +131,37 @@ function fakeWorld(initial, opts = {}) {
   };
 }
 
-test('installs per-site instruction probes and leaves .rdata untouched', () => {
+test('installs entry gate + per-site probes and leaves .rdata untouched', () => {
   const w = fakeWorld('windows');
   w.installModule();
   const installed = w.events.find((e) => e.event === 'platform_hook.installed');
-  assert.ok(installed, 'platform_hook.installed emitted');
+  assert.ok(installed);
   assert.equal(installed.before, 'windows');
   assert.equal(installed.hooks_ok, true);
-  assert.equal(w.attaches.size, SITES.length);
-  assert.equal(w.literal(), 'windows', 'shared literal untouched');
-  assert.equal(w.invokeSite(0), 'windows');
+  assert.equal(w.attaches.size, SITES.length + 1);
+  assert.equal(w.literal(), 'windows');
+  assert.equal(w.invokeSiteC(RET_GET_SYSINFO), 'windows');
+  assert.equal(w.invokeSite(1), 'windows');
   assert.equal(w.events.filter((e) => e.event === 'platform_hook.applied').length, 0);
 });
 
-test('android flag rewrites rdx at all three system-info sites while keeping .rdata="windows"', () => {
+test('android flag spoofs GetSystemInfo* callers while keeping GetWXConfig on windows', () => {
   const w = fakeWorld('windows');
   w.installModule();
   w.setFlag('android');
   w.poll();
-  assert.equal(w.literal(), 'windows', '__wxConfig shared literal stays windows');
-  for (let i = 0; i < SITES.length; i++) {
-    assert.equal(w.invokeSite(i), 'android', `site ${SITES[i].name} reports android`);
-  }
-  // Unrelated rdx pointer must not be touched.
-  assert.equal(w.invokeSite(0, BASE + 0x1234), '0x' + (BASE + 0x1234).toString(16));
-  const applied = w.events.find((e) => e.event === 'platform_hook.applied');
-  assert.ok(applied);
-  assert.equal(applied.value, 'android');
-  assert.equal(applied.mode, 'sysinfo_sites');
+  assert.equal(w.literal(), 'windows', 'shared literal stays windows');
+  // Site C called by GetWXConfig() MUST stay windows
+  assert.equal(w.invokeSiteC(RET_WXCONFIG), 'windows', 'GetWXConfig stays windows');
+  // Site C called by the three JSAPI handlers MUST report android
+  assert.equal(w.invokeSiteC(RET_GET_SYSINFO), 'android');
+  assert.equal(w.invokeSiteC(RET_GET_SYSINFO_SYNC), 'android');
+  assert.equal(w.invokeSiteC(RET_GET_SYSINFO_ASYNC), 'android');
+  // Site D and Site E report android
+  assert.equal(w.invokeSite(1), 'android');
+  assert.equal(w.invokeSite(2), 'android');
+  // Unrelated rdx pointer must not be touched
+  assert.equal(w.invokeSite(1, BASE + 0x1234), '0x' + (BASE + 0x1234).toString(16));
   assert.equal(w.events.filter((e) => e.event === 'platform_hook.error').length, 0);
 });
 
@@ -157,9 +181,10 @@ test('"0"/"off" restores windows live without restarting', () => {
   w.installModule();
   w.setFlag('android');
   w.poll();
-  assert.equal(w.invokeSite(1), 'android');
+  assert.equal(w.invokeSiteC(RET_GET_SYSINFO), 'android');
   w.setFlag('0');
   w.poll();
+  assert.equal(w.invokeSiteC(RET_GET_SYSINFO), 'windows');
   assert.equal(w.invokeSite(1), 'windows');
   const last = w.events.filter((e) => e.event === 'platform_hook.applied').pop();
   assert.equal(last.value, 'windows');
@@ -170,7 +195,7 @@ test('unsupported value is rejected without enabling spoofing', () => {
   w.installModule();
   w.setFlag('ios');
   w.poll();
-  assert.equal(w.invokeSite(0), 'windows');
+  assert.equal(w.invokeSite(1), 'windows');
   const rejected = w.events.find((e) => e.event === 'platform_hook.rejected');
   assert.ok(rejected);
   assert.equal(rejected.reason, 'unsupported:ios');
