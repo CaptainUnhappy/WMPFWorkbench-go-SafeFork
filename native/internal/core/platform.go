@@ -9,10 +9,11 @@ import (
 )
 
 // platform.spoof talks to tools/native_platform_hook.js, which runs inside the
-// WeChatAppEx browser shell. The hook rewrites the shared "windows" literal that
-// every WMPF system-info builder copies (flue+0xB1F15A6), so wx.getSystemInfo,
-// wx.getSystemInfoAsync and the renderer's wx.getPlatform all report a mobile
-// platform while the switch is on.
+// WeChatAppEx browser shell. The hook attaches instruction-level probes at the
+// three WMPF system-info builders (flue+0x264BF9D / 0x264DE24 / 0x2733492) so
+// miniapp-facing wx.getSystemInfo/getSystemInfoSync/getSystemInfoAsync/
+// getDeviceInfo report a mobile platform while the shared "windows" literal
+// (flue+0xB1F15A6) and __wxConfig.platform stay "windows" for the base library.
 //
 // Like the phone switch, coordination is a flag file in TempDir; the hook polls
 // it and applies or reverts the patch live, so no relaunch is needed.

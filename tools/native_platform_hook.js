@@ -1,31 +1,35 @@
 'use strict';
-// native_platform_hook.js -- reports a mobile platform instead of "windows".
+// native_platform_hook.js -- reports a mobile platform to miniapp system-info
+// APIs while keeping the WMPF base library (__wxConfig.platform) on "windows".
 //
 // Embedded into the observer's full source by native/worker/build.ps1 as
 // NATIVE_PLATFORM_HOOK_SOURCE and loaded in the WeChatAppEx browser shell.
 //
-// Why a memory rewrite instead of a call hook: the WMPF system-info builders do
-// not compute the platform, they copy one shared .rdata literal. In flue.dll
-// 5.10.7300.414 that literal is "windows" (7 bytes, no terminator padding), and
-// every consumer points at the same address:
+// Why per-site instruction hooks instead of overwriting the shared .rdata
+// literal (flue+0xB1F15A6):
+//   In flue.dll 5.10.7300.414, nine sites reference the same "windows" literal.
+//   Sites A/B (0x25D6FB0 / 0x25D7AF0, AppletIndexContainer::GetWXConfig) feed
+//   __wxConfig.platform directly into WAServiceMainContext.js. Rewriting the
+//   shared literal turns __wxConfig.platform into "android", which flips 67
+//   isAndroid branches inside the base library -- most fatally routing
+//   wx.request and wx.downloadFile/loadFontFace to createRequestTaskAsync /
+//   createDownloadTaskAsync, neither of which exists in WAPCAdapterAppIndex.js.
 //
-//   flue+0xB1F15A6  "windows"
-//     0x25d7262  platform  (system info)      0x264de1d  platform
-//     0x25d8299  platform  (system info)      0x273348b  platform
-//     0x264bf96  platform  (system info)      0x273cc10  platform
-//     0x8d896c1  setPlatform(value, len=7) -> renderer wx.getPlatform()
-//     0x26a86a6  system="windows" (device info)
-//     0x9e5aea7  string getter
+//   Sites C/D/E feed only the miniapp-facing getSystemInfo / getDeviceInfo /
+//   getAppBaseInfo builders (each loads rdx = "windows" via `48 8d 15 disp32`
+//   and immediately calls base::Value(const char*) at 0x13317f0):
+//     Site C: lea @ 0x264BF96 -> hook @ 0x264BF9D  (getSystemInfo A)
+//     Site D: lea @ 0x264DE1D -> hook @ 0x264DE24  (getSystemInfo/getDeviceInfo)
+//     Site E: lea @ 0x273348B -> hook @ 0x2733492  (getSystemInfo B)
 //
-// Rewriting those 7 bytes changes all of them in one step, so the appservice
-// (wx.getSystemInfo/getSystemInfoAsync) and the renderer (wx.getPlatform) agree.
-// The replacement must also be 7 bytes because 0x8d896c1 passes len=7 to
-// setPlatform explicitly; a shorter value there would publish trailing garbage.
+//   Attaching an instruction-level probe (a bare function, NOT {onEnter}) right
+//   after each LEA replaces rdx with our UTF-8 buffer when the flag is on,
+//   leaving .rdata and __wxConfig.platform untouched.
 //
-// Switch: <TempDir>\wmpf-mobile-platform.flag, applied live every POLL_MS.
-//   "android"  -> patch "windows" -> "android"   (on, the debug default)
-//   "" / "0" / "off" / "windows"                 (off, original bytes restored)
-// Any other value is rejected and reported; the hook never guesses a length.
+// Switch: <TempDir>\wmpf-mobile-platform.flag, polled every POLL_MS.
+//   "android"                 -> system-info APIs report "android"
+//   "" / "0" / "off" / "windows" -> restore "windows"
+// Any other value is rejected and reported.
 //
 // RVAs are for the pinned runtime (flue.dll 5.10.7300.414, client 0x03070006).
 //
@@ -38,8 +42,18 @@ const ORIGINAL = 'windows';
 const FLAG_NAME = 'wmpf-mobile-platform.flag';
 const POLL_MS = 200;
 
-const SUPPORTED = {android: 'android'}; // 7-byte values only
-const SUPPORTED_VALUES = Object.keys(SUPPORTED).map((k) => SUPPORTED[k]);
+// Each site executes `48 8d 15 <disp32>` (lea rdx, [rip + disp32]) pointing at
+// RVA_PLATFORM_LITERAL, followed immediately by a straight-line sequence before
+// `call 0x1813317f0`. Hooking at hookRva lets an instruction-level probe swap
+// context.rdx safely without touching .rdata or __wxConfig.platform.
+const SYSTEM_INFO_SITES = [
+    {name: 'sysinfo_c', leaRva: 0x264BF96, hookRva: 0x264BF9D},
+    {name: 'sysinfo_d', leaRva: 0x264DE1D, hookRva: 0x264DE24},
+    {name: 'sysinfo_e', leaRva: 0x273348B, hookRva: 0x2733492}
+];
+const LEA_RDX_RIP_PREFIX = [0x48, 0x8D, 0x15];
+
+const SUPPORTED = {android: 'android'};
 
 function emit(event, data) { send(Object.assign({event: event, pid: Process.id}, data || {})); }
 function attempt(fn) { try { return fn(); } catch (_) { return null; } }
@@ -81,9 +95,8 @@ function resolveTarget(raw) {
     return {error: 'unsupported:' + v};
 }
 
-// readLiteral reads exactly the 7 bytes. A C-string read is wrong here: the
-// literal is packed against following data with no NUL terminator, so
-// readCString(8) returns "windows\xEF" and would defeat the precheck.
+// readLiteral reads exactly LITERAL_LEN bytes via readU8 so the precheck works
+// even if a test fixture packs non-NUL bytes right after the literal.
 function readLiteral(base) {
     return attempt(() => {
         const adr = base.add(RVA_PLATFORM_LITERAL);
@@ -93,37 +106,64 @@ function readLiteral(base) {
     }) || '';
 }
 
-// writeLiteral flips the shared literal between "windows" and the target and
-// verifies the bytes afterwards; a failed verification is reported and rolled
-// back rather than assumed to have worked.
-function writeLiteral(base, value) {
-    const adr = base.add(RVA_PLATFORM_LITERAL);
-    const current = readLiteral(base);
-    const text = value || ORIGINAL;
-    // Only a known literal may be rewritten: anything else means the runtime
-    // build does not match this RVA table and must be left alone.
-    const known = current === ORIGINAL || SUPPORTED_VALUES.indexOf(current) >= 0;
-    if (!known) return {ok: false, step: 'precheck', found: current};
-    if (current === text) return {ok: true, unchanged: true, value: text};
-    if (text.length !== LITERAL_LEN) return {ok: false, step: 'length', value: text};
-    const bytes = [];
-    for (let i = 0; i < LITERAL_LEN; i++) bytes.push(text.charCodeAt(i));
-    if (!attempt(() => Memory.protect(adr, LITERAL_LEN, 'rw-'))) {
-        return {ok: false, step: 'protect'};
-    }
-    attempt(() => adr.writeByteArray(bytes));
-    Memory.protect(adr, LITERAL_LEN, 'r--');
-    const after = readLiteral(base);
-    if (after !== text) {
-        return {ok: false, step: 'verify', found: after, wanted: text};
-    }
-    return {ok: true, value: after};
+function hasLeaRdxPrefix(base, leaRva) {
+    return attempt(() => {
+        const adr = base.add(leaRva);
+        for (let i = 0; i < LEA_RDX_RIP_PREFIX.length; i++) {
+            if (adr.add(i).readU8() !== LEA_RDX_RIP_PREFIX[i]) return false;
+        }
+        return true;
+    }) === true;
 }
 
 let moduleBase = null;
-let moduleState = {};
+let literalAddr = null;
+let hooksInstalled = false;
+let appliedValue = ORIGINAL;
+let activePtr = null;
 let lastFlagRaw = null;
 let lastError = '';
+const allocatedStrings = {};
+
+function getTargetPtr(value) {
+    if (!value) return null;
+    if (!allocatedStrings[value]) {
+        allocatedStrings[value] = Memory.allocUtf8String(value);
+    }
+    return allocatedStrings[value];
+}
+
+function installSiteHooks(base) {
+    const found = readLiteral(base);
+    if (found !== ORIGINAL) {
+        return {ok: false, step: 'precheck', found: found};
+    }
+    for (let i = 0; i < SYSTEM_INFO_SITES.length; i++) {
+        const site = SYSTEM_INFO_SITES[i];
+        if (!hasLeaRdxPrefix(base, site.leaRva)) {
+            return {ok: false, step: 'precheck_site', found: site.name};
+        }
+    }
+    literalAddr = base.add(RVA_PLATFORM_LITERAL);
+    for (let i = 0; i < SYSTEM_INFO_SITES.length; i++) {
+        const site = SYSTEM_INFO_SITES[i];
+        const target = base.add(site.hookRva);
+        try {
+            // Bare function argument => Frida instruction-level probe; safe
+            // mid-function without modifying the return address on the stack.
+            Interceptor.attach(target, function () {
+                if (!activePtr) return;
+                if (this.context && this.context.rdx && this.context.rdx.equals(literalAddr)) {
+                    this.context.rdx = activePtr;
+                }
+            });
+        } catch (e) {
+            return {ok: false, step: 'attach', found: site.name, wanted: String(e)};
+        }
+    }
+    hooksInstalled = true;
+    return {ok: true};
+}
 
 function applyFlag(reason) {
     if (!moduleBase) return;
@@ -139,17 +179,20 @@ function applyFlag(reason) {
         return;
     }
     lastError = '';
-    const res = writeLiteral(moduleBase, target.value);
-    if (res.ok && res.unchanged) return;
-    if (res.ok) {
-        moduleState.applied = res.value || 'windows';
-        emit('platform_hook.applied', {
-            value: moduleState.applied, requested: raw, changed: !res.unchanged,
-            source: reason, base: moduleBase.toString()
-        });
-    } else {
-        emit('platform_hook.error', {step: res.step, found: res.found, wanted: res.wanted, requested: raw});
+    if (!hooksInstalled) {
+        if (target.value) {
+            emit('platform_hook.error', {step: 'precheck', found: readLiteral(moduleBase), wanted: target.value, requested: raw});
+        }
+        return;
     }
+    const desired = target.value || ORIGINAL;
+    if (desired === appliedValue) return;
+    activePtr = target.value ? getTargetPtr(target.value) : null;
+    appliedValue = desired;
+    emit('platform_hook.applied', {
+        value: appliedValue, requested: raw, changed: true,
+        source: reason, base: moduleBase.toString(), mode: 'sysinfo_sites'
+    });
 }
 
 function install(m) {
@@ -157,12 +200,20 @@ function install(m) {
     const key = m.base.toString();
     if (moduleBase && moduleBase.toString() === key) return;
     moduleBase = m.base;
-    moduleState = {base: key, applied: ''};
+    hooksInstalled = false;
+    appliedValue = ORIGINAL;
+    activePtr = null;
+    const before = readLiteral(m.base);
+    const res = installSiteHooks(m.base);
     emit('platform_hook.installed', {
         base: key, literal: m.base.add(RVA_PLATFORM_LITERAL).toString(),
-        before: readLiteral(m.base), temp_dir: tempDir, temp_source: tempDirSource,
+        before: before, hooks_ok: res.ok, sites: SYSTEM_INFO_SITES.map((s) => s.name),
+        temp_dir: tempDir, temp_source: tempDirSource,
         flag_raw: readFileText(tempDir + FLAG_NAME)
     });
+    if (!res.ok) {
+        emit('platform_hook.error', {step: res.step, found: res.found, wanted: res.wanted, requested: readFileText(tempDir + FLAG_NAME)});
+    }
     lastFlagRaw = null;
     applyFlag('install');
 }
@@ -172,6 +223,7 @@ attempt(() => Process.enumerateModules().forEach(install));
 setInterval(() => applyFlag('poll'), POLL_MS);
 emit('platform_hook.ready', {
     temp_dir: tempDir, temp_source: tempDirSource,
-    flag_raw: readFileText(tempDir + FLAG_NAME)
+    flag_raw: readFileText(tempDir + FLAG_NAME),
+    mode: 'sysinfo_sites'
 });
 })();
