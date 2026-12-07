@@ -149,6 +149,10 @@ source += NATIVE_APPID_HOOK_SOURCE;
 source += "\n";
 source += NATIVE_PHONE_HOOK_SOURCE;
 #endif
+#ifdef NATIVE_PLATFORM_HOOK_SOURCE
+source += "\n";
+source += NATIVE_PLATFORM_HOOK_SOURCE;
+#endif
 #ifdef NATIVE_DEVTOOLS_FILTER_SOURCE
 source += "\n";
 source += NATIVE_DEVTOOLS_FILTER_SOURCE;
