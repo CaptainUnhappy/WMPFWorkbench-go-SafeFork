@@ -167,6 +167,54 @@ func (s *Service) directJump(ctx context.Context, target string) error {
 	return nil
 }
 
+type readyWaiter interface {
+	WaitReady(context.Context, string) (any, error)
+}
+
+func waitBudget(ctx context.Context, twoHop, allowRestart bool) (context.Context, context.CancelFunc) {
+	const maxAttemptWait = 60 * time.Second
+	limit := time.Duration(0)
+	if twoHop {
+		limit = maxAttemptWait
+	}
+	if allowRestart {
+		if deadline, ok := ctx.Deadline(); ok {
+			if rem := time.Until(deadline); rem > 0 {
+				half := rem / 2
+				if limit == 0 || half < limit {
+					limit = half
+				}
+			}
+		}
+		if limit == 0 || limit > maxAttemptWait {
+			limit = maxAttemptWait
+		}
+	}
+	if limit > 0 {
+		return context.WithTimeout(ctx, limit)
+	}
+	return ctx, func() {}
+}
+
+func (s *Service) waitForReady(ctx context.Context, sessionID string, twoHop, allowRestart bool) (any, error) {
+	waitCtx, cancel := waitBudget(ctx, twoHop, allowRestart)
+	defer cancel()
+	if waiter, ok := s.Runtime.(readyWaiter); ok {
+		ready, err := waiter.WaitReady(waitCtx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if twoHop && s.sessionWebsocket(sessionID) == "" {
+			return s.waitBridgeReady(waitCtx, sessionID)
+		}
+		return ready, nil
+	}
+	if twoHop {
+		return s.waitBridgeReady(waitCtx, sessionID)
+	}
+	return nil, nil
+}
+
 func (s *Service) waitBridgeReady(ctx context.Context, sessionID string) (any, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
@@ -179,15 +227,27 @@ func (s *Service) waitBridgeReady(ctx context.Context, sessionID string) (any, e
 				continue
 			}
 			setup, _ := row["setup_seen"].(bool)
+			cdpOK, _ := row["cdp_ok"].(bool)
 			ws, _ := row["cdp_websocket"].(string)
 			state, _ := row["state"].(string)
-			if setup && ws != "" && state == "debug_ready" {
+			if (setup || cdpOK) && ws != "" && state == "debug_ready" {
 				return row, nil
+			}
+			if state == "error" || state == "closed" {
+				reason, _ := row["ready_failure"].(string)
+				if reason == "" {
+					reason = "session_error"
+				}
+				detail, _ := row["error"].(string)
+				if detail == "" {
+					detail = fmt.Sprintf("桥会话在就绪前已终止（state=%s）", state)
+				}
+				return nil, &hostruntime.ReadyFailure{Reason: reason, Detail: detail}
 			}
 		}
 		select {
 		case <-waitCtx.Done():
-			return nil, waitCtx.Err()
+			return nil, &hostruntime.ReadyFailure{Reason: "watchdog", Detail: waitCtx.Err().Error()}
 		case <-ticker.C:
 		}
 	}
@@ -207,6 +267,14 @@ func (s *Service) waitTargetActive(ctx context.Context, sessionID, target string
 			active, _ := row["active_appid"].(string)
 			if active == target {
 				return nil
+			}
+			state, _ := row["state"].(string)
+			if state == "error" || state == "closed" {
+				detail, _ := row["error"].(string)
+				if detail != "" {
+					return fmt.Errorf("二跳目标 %s 激活前会话已终止（state=%s）: %s", target, state, detail)
+				}
+				return fmt.Errorf("二跳目标 %s 激活前会话已终止（state=%s）", target, state)
 			}
 		}
 		select {
@@ -1112,18 +1180,14 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			}
 			return result, err
 		}
-		waiter, ok := s.Runtime.(interface {
-			WaitReady(context.Context, string) (any, error)
-		})
-		if !ok && !twoHop {
+		_, hasWaiter := s.Runtime.(readyWaiter)
+		if !hasWaiter && !twoHop {
 			return result, nil
 		}
-		var ready any
-		if twoHop {
-			ready, err = s.waitBridgeReady(ctx, sessionID(result))
-		} else {
-			ready, err = waiter.WaitReady(ctx, sessionID(result))
-		}
+		restartBad, _ := args["restart_on_bad_preload"].(bool)
+		restartAny, _ := args["restart_on_failure"].(bool)
+		allowRestart := restartBad || restartAny
+		ready, err := s.waitForReady(ctx, sessionID(result), twoHop, allowRestart)
 		if err == nil {
 			if row, ok := ready.(map[string]any); ok {
 				row["restarted"] = false
@@ -1142,25 +1206,30 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			}
 			return ready, err
 		}
-		var failure *hostruntime.ReadyFailure
-		reason := ""
-		if errors.As(err, &failure) {
-			reason = failure.Reason
+		failureReasonOf := func(e error) string {
+			var failure *hostruntime.ReadyFailure
+			if errors.As(e, &failure) {
+				return failure.Reason
+			}
+			return ""
 		}
+		reason := failureReasonOf(err)
 		withReason := func(v any, e error) (any, error) {
+			r := failureReasonOf(e)
+			if r == "" {
+				r = reason
+			}
 			if row, ok := v.(map[string]any); ok {
-				row["failure_reason"] = reason
+				row["failure_reason"] = r
 			} else if e != nil {
-				v = map[string]any{"ok": false, "failure_reason": reason, "error": e.Error()}
+				v = map[string]any{"ok": false, "failure_reason": r, "error": e.Error()}
 			}
 			if twoHop {
 				v = annotateLaunch(v, target, hop)
 			}
 			return v, e
 		}
-		restartBad, _ := args["restart_on_bad_preload"].(bool)
-		restartAny, _ := args["restart_on_failure"].(bool)
-		shouldRestart := (restartBad || restartAny) && recoverableReadyFailure(reason)
+		shouldRestart := allowRestart && recoverableReadyFailure(reason)
 		if !shouldRestart {
 			return withReason(ready, err)
 		}
@@ -1173,11 +1242,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			s.rememberTwoHop(sessionID(result), hop)
 			_ = armNativeJumpHookForSession(sessionID(result), target)
 		}
-		if twoHop {
-			ready, err = s.waitBridgeReady(ctx, sessionID(result))
-		} else {
-			ready, err = waiter.WaitReady(ctx, sessionID(result))
-		}
+		ready, err = s.waitForReady(ctx, sessionID(result), twoHop, false)
 		if err == nil {
 			if row, ok := ready.(map[string]any); ok {
 				row["restarted"] = true
