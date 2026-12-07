@@ -35,7 +35,7 @@ static inline std::string GetEnvUtf8(const wchar_t* name) {
     return WideToUtf8(buf);
 }
 
-static inline std::string ReadTextUtf8Path(const std::string& pathUtf8) {
+static inline std::string ReadBinaryUtf8Path(const std::string& pathUtf8) {
     std::wstring pathW = Utf8ToWide(pathUtf8);
     if (pathW.empty()) return std::string();
     FILE* f = nullptr;
@@ -45,6 +45,11 @@ static inline std::string ReadTextUtf8Path(const std::string& pathUtf8) {
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
     fclose(f);
+    return s;
+}
+
+static inline std::string ReadTextUtf8Path(const std::string& pathUtf8) {
+    std::string s = ReadBinaryUtf8Path(pathUtf8);
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
     return s;
 }

@@ -165,7 +165,7 @@ static BOOL WINAPI DetourCPW(LPCWSTR app, LPWSTR cmdline,
     if (p == std::wstring::npos) {
         cmd += L" --product-id=3000";
     } else {
-        size_t e = p + 14;
+        size_t e = p + 13;
         while (e < cmd.size() && iswdigit(cmd[e])) ++e;
         cmd = cmd.substr(0, p) + L"--product-id=3000" + cmd.substr(e);
     }
@@ -180,7 +180,7 @@ static BOOL WINAPI DetourCPW(LPCWSTR app, LPWSTR cmdline,
             while (e2 < cmd.size() && cmd[e2] == L' ') ++e2;
             bool emptyVal = (e2 >= cmd.size() || cmd[e2] == L'-');
             if (emptyVal) {
-                cmd.insert(v, L" MicroMessenger/3.7.6(0x03070006) WindowsWechat");
+                cmd.insert(v, L" \"MicroMessenger/3.7.6(0x03070006) WindowsWechat\"");
                 printf("[cpw] UA injected after --wechat-sub-user-agent\n");
             }
         }
@@ -535,9 +535,18 @@ static void Pump(int ms) {
     }
 }
 
+static std::string ResolveHostPath(const std::string& name) {
+    bool abs = (name.size() > 2 && name[1] == ':') ||
+               (name.size() > 1 && name[0] == '\\' && name[1] == '\\');
+    return abs ? name : g_dataDir + "\\" + name;
+}
+
 static std::string ReadText(const std::string& name) {
-    std::string p = name.size() > 2 && name[1] == ':' ? name : g_dataDir + "\\" + name;
-    return ReadTextUtf8Path(p);
+    return ReadTextUtf8Path(ResolveHostPath(name));
+}
+
+static std::string ReadBinary(const std::string& name) {
+    return ReadBinaryUtf8Path(ResolveHostPath(name));
 }
 
 static int CountChildren(DWORD parent, const wchar_t* exe) {
@@ -856,11 +865,16 @@ int main() {
     const bool noExtra = getenv("WMPF_NO_EXTRA_CFG") != nullptr;
     // 官方 LaunchAppletV4 参数里有 "game_type":2（小游戏模式）；宿主缺这一步，
     // 试着从 cfg JSON / wmpf_extra_config 下发，让 BROWSER 侧 scene 变 1168。
-    const char* gt = getenv("WMPF_GAME_TYPE");
-    const std::string gtTop = gt ? (std::string("\"game_type\":") + gt + ",")
-                                 : std::string("");
-    const std::string gtExtra = gt ? (std::string("\"game_type\":") + gt + ",")
-                                   : std::string("");
+    std::string gtDigits;
+    if (const char* gt = getenv("WMPF_GAME_TYPE")) {
+        for (const char* p = gt; *p; ++p) {
+            if (*p >= '0' && *p <= '9') gtDigits += *p;
+        }
+    }
+    const std::string gtTop = !gtDigits.empty() ? (std::string("\"game_type\":") + gtDigits + ",")
+                                                : std::string("");
+    const std::string gtExtra = !gtDigits.empty() ? (std::string("\"game_type\":") + gtDigits + ",")
+                                                  : std::string("");
     std::string uinJson;
     if (const char* uin = getenv("WMPF_UIN")) {
         std::string digits;
@@ -1083,7 +1097,7 @@ int main() {
     }
 
     // 6) InitApi(play, cfg, len, 1) —— 官方 a2=0x2d(45) a3=1
-    std::string initcfg = ReadText("yyb_init_api_config.bin");
+    std::string initcfg = ReadBinary("yyb_init_api_config.bin");
     uint64_t s4 = ((Fn5)wvt[0])(play, (void*)initcfg.data(),
                                 (void*)initcfg.size(), (void*)1, nullptr);
     printf("[play] InitApi=%llu (len=%zu)\n", (unsigned long long)s4,
@@ -1279,7 +1293,7 @@ int main() {
             Pump(ms);
         }
     }
-    std::string launch = ReadText(g_launchCfgFile);
+    std::string launch = ReadBinary(g_launchCfgFile);
     printf("[launch] cfg file=%s len=%zu appid=%s\n", g_launchCfgFile.c_str(),
            launch.size(), kAppId);
     // Runtime 初始化需要有效的顶层 HWND。生产路径保持窗口隐藏；诊断环境可显式显示。

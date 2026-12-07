@@ -1,36 +1,62 @@
 'use strict';
 // Minimal Frida script for owned WeChatAppEx children.
 // Rewrites the destination AppID inside the native JSAPI implementation.
+// Wrapped in an IIFE because native/worker/main.cpp concatenates multiple agent
+// sources into one script; bare top-level declarations would clobber emit().
+(function () {
 function emit(event, data) {
     send(Object.assign({event: event, pid: Process.id}, data || {}));
 }
 function attempt(fn) { try { return fn(); } catch (_) { return null; } }
 function jumpFlagPath(name) {
     let dir = 'C:\\Windows\\Temp\\';
-    try { dir = (Process.environment.WMPF_TEMP_DIR || dir).trim(); } catch (_) {}
+    try {
+        if (typeof launchConfig === 'object' && launchConfig && launchConfig.tempDir) {
+            dir = String(launchConfig.tempDir).trim();
+        } else if (typeof Process !== 'undefined' && Process.environment && Process.environment.WMPF_TEMP_DIR) {
+            dir = String(Process.environment.WMPF_TEMP_DIR).trim();
+        }
+    } catch (_) {}
     if (dir && !/[\\/]$/.test(dir)) dir += '\\';
     return dir + name;
 }
-function readTargetFile(name) {
+function readTextSafe(path) {
+    let f = null;
     try {
-        const f = new File(jumpFlagPath(name), 'r');
-        const bytes = new Uint8Array(f.readAll());
-        f.close();
-        let v = '';
-        for (let i = 0; i < bytes.length; i++) v += String.fromCharCode(bytes[i]);
-        v = v.trim();
-        return /^wx[0-9a-f]{16}$/.test(v) ? v : '';
+        f = new File(path, 'r');
+        if (typeof f.readText === 'function') {
+            return String(f.readText()).trim();
+        }
+        if (typeof f.readAll === 'function') {
+            const bytes = new Uint8Array(f.readAll());
+            let v = '';
+            for (let i = 0; i < bytes.length; i++) v += String.fromCharCode(bytes[i]);
+            return v.trim();
+        }
+        return '';
     } catch (_) {
         return '';
+    } finally {
+        if (f) {
+            try { f.close(); } catch (_) {}
+        }
     }
+}
+function readTargetFile(name) {
+    const v = readTextSafe(jumpFlagPath(name));
+    return /^wx[0-9a-f]{16}$/.test(v) ? v : '';
 }
 function readTarget() {
     let v = '';
-    try { v = (Process.environment.WMPF_JUMP_TARGET_APPID || '').trim(); } catch (_) {}
+    try {
+        if (typeof Process !== 'undefined' && Process.environment && Process.environment.WMPF_JUMP_TARGET_APPID) {
+            v = String(Process.environment.WMPF_JUMP_TARGET_APPID).trim();
+        }
+    } catch (_) {}
     if (/^wx[0-9a-f]{16}$/.test(v)) return v;
     const sid = (typeof launchConfig === 'object' && launchConfig && launchConfig.sessionId)
         ? String(launchConfig.sessionId).trim() : '';
-    if (sid) {
+    if (sid && /^[A-Za-z0-9._@-]{1,128}$/.test(sid)) {
         v = readTargetFile('wmpf-jump-target-' + sid + '.txt');
         if (v) return v;
     }
@@ -46,9 +72,14 @@ function readSso(p) {
     });
 }
 function writeSso(p, value) {
-    // Valid AppIDs are 18 chars, so the inline short-string form fits.
+    // Valid AppIDs are 18 chars (<=22). Only overwrite inline short-string form
+    // (mark >= 0) so a heap-allocated std::string pointer is never corrupted.
+    if (!value || value.length > 22) return false;
+    const mark = p.add(23).readS8();
+    if (mark < 0) return false;
     p.writeUtf8String(value);
     p.add(23).writeS8(value.length);
+    return true;
 }
 function asciiPattern(text) {
     let out = '';
@@ -59,16 +90,7 @@ function asciiPattern(text) {
     return out;
 }
 function readScanFlag() {
-    try {
-        const f = new File(jumpFlagPath('wmpf-native-xref-scan.flag'), 'r');
-        const bytes = new Uint8Array(f.readAll());
-        f.close();
-        let text = '';
-        for (let i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
-        return text.trim() === '1';
-    } catch (_) {
-        return false;
-    }
+    return readTextSafe(jumpFlagPath('wmpf-native-xref-scan.flag')) === '1';
 }
 function findAllStrings(m, text) {
     const pattern = asciiPattern(text);
@@ -231,8 +253,9 @@ function install(m) {
                     for (const off of [40, 64]) {
                         const cur = readSso(obj.add(off));
                         if (!cur || cur === target) continue;
-                        writeSso(obj.add(off), target);
-                        changed.push({off: off, from: cur, to: target});
+                        if (writeSso(obj.add(off), target)) {
+                            changed.push({off: off, from: cur, to: target});
+                        }
                     }
                     if (changed.length) emit('native_hook.rewrite_appid', {changed: changed});
                 }
@@ -245,3 +268,4 @@ function install(m) {
 Process.attachModuleObserver({onAdded: install});
 attempt(() => Process.enumerateModules().forEach(install));
 emit('native_hook.ready', {});
+})();

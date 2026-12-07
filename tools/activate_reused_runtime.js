@@ -82,6 +82,7 @@ Process.attachModuleObserver({onAdded(m) {
                 if (container.isNull() || !container.add(64).readPointer().equals(r))
                     throw new Error('Runtime/container identity mismatch');
                 const tab = container.add(88).readPointer();
+                if (tab.isNull()) throw new Error('Runtime/tab pointer is null');
                 const contents = tab.add(56).readPointer();
                 const server = r.add(1480).readPointer();
                 if (contents.isNull() || server.isNull() || !server.add(8).readPointer().equals(r))

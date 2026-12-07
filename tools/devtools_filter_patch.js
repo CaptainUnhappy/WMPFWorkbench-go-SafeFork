@@ -8,11 +8,16 @@
 // (RVA 0x30c94f0, signature (out, a, b)) parses the payload into the message
 // object; clearing the tag at obj+8 during its leave makes the filter take the
 // direct-forward branch instead of the executionContext whitelist check.
+(function () {
 const PARSE_RVA = 0x30c94f0;
 let calls = 0, rewritten = 0, errors = 0;
+const installed = Object.create(null);
 
 Process.attachModuleObserver({onAdded(m) {
     if (m.name.toLowerCase() !== 'flue.dll') return;
+    const key = m.base.toString();
+    if (installed[key]) return;
+    installed[key] = true;
     try {
         Interceptor.attach(m.base.add(PARSE_RVA), {
             onEnter(a) { this.out = a[0]; },
@@ -31,7 +36,7 @@ Process.attachModuleObserver({onAdded(m) {
                 }
             },
         });
-        emit('devtools_filter.patched', {rva: PARSE_RVA, base: m.base.toString()});
+        emit('devtools_filter.patched', {rva: PARSE_RVA, base: key});
         setInterval(function () {
             emit('devtools_filter.stats', {calls: calls, rewritten: rewritten, errors: errors});
         }, 30000);
@@ -39,3 +44,4 @@ Process.attachModuleObserver({onAdded(m) {
         emit('devtools_filter.error', {error: String(e)});
     }
 }});
+})();

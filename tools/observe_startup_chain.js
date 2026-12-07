@@ -49,22 +49,34 @@ const HARD_FORCED_APPID = ''; // disabled: study the pure in-app jump path first
 // Launch appid must NOT be rewritten: that path is bound to the app-store f27
 // envelope and fails with host.applet_event code=200. Only applets arrived at
 // via in-app navigation (no f27) are rewritten.
-const LAUNCH_APPID = 'wx1644df8e4fe6f725';
-// Reads the opt-in appid override. Env first, then a fixed file so the value
-// survives the worker -> host hand-off without relying on env propagation.
+const LAUNCH_APPID = (typeof launchConfig === 'object' && launchConfig && launchConfig.appid)
+    ? String(launchConfig.appid).trim() : 'wx1644df8e4fe6f725';
+// Reads the opt-in appid override. Env first, then launchConfig.tempDir / temp
+// fallback using Frida 17 File.readText() so the file handle is always closed.
 function forcedAppid() {
     let v = '';
-    try { v = (Process.environment.WMPF_FORCE_APPID || '').trim(); } catch (e) {}
+    try {
+        if (typeof Process !== 'undefined' && Process.environment && Process.environment.WMPF_FORCE_APPID) {
+            v = String(Process.environment.WMPF_FORCE_APPID).trim();
+        }
+    } catch (e) {}
     if (!v) {
+        let dir = 'C:\\Windows\\Temp\\';
         try {
-            const f = new File('C:\\Windows\\Temp\\wmpf-force-appid.txt', 'r');
-            const buf = f.readAll(); // ArrayBuffer; toString() would yield [object ArrayBuffer]
-            const bytes = new Uint8Array(buf);
-            let s = '';
-            for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-            f.close();
-            v = s.trim();
-        } catch (e) {}
+            if (typeof launchConfig === 'object' && launchConfig && launchConfig.tempDir) {
+                dir = String(launchConfig.tempDir).trim();
+            }
+        } catch (_) {}
+        if (dir && !/[\\/]$/.test(dir)) dir += '\\';
+        let f = null;
+        try {
+            f = new File(dir + 'wmpf-force-appid.txt', 'r');
+            if (typeof f.readText === 'function') {
+                v = String(f.readText()).trim();
+            }
+        } catch (e) {} finally {
+            if (f) { try { f.close(); } catch (_) {} }
+        }
     }
     if (!v) { v = HARD_FORCED_APPID; }
     return /^wx[0-9a-f]{16}$/.test(v) ? v : '';
@@ -173,7 +185,9 @@ function installBrowser(m) {
                     const cur = h.address.readUtf8String(18);
                     if (!/^wx[0-9a-f]{16}$/.test(cur)) continue;
                     if (cur === forced || cur === KEEP || cur === LAUNCH_APPID) continue;
-                    h.address.writeUtf8String(forced);
+                    const bytes = [];
+                    for (let i = 0; i < forced.length; i++) bytes.push(forced.charCodeAt(i));
+                    h.address.writeByteArray(bytes);
                     rewritten.push({off: h.address.sub(a[3]).toInt32(), from: cur});
                 }
                 if (rewritten.length) emit('config.force_appid', {to: forced, hits: rewritten});
