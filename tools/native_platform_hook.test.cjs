@@ -17,7 +17,10 @@ function fakeWorld(initial) {
   const bytes = new Map(); // absolute address -> byte
   const put = (addr, text) => {
     for (let i = 0; i < text.length; i++) bytes.set(addr + i, text.charCodeAt(i));
-    bytes.set(addr + text.length, 0);
+    // Real runtime: the literal is packed against following data, not NUL
+    // terminated. Keep the same shape so a readCString-based implementation
+    // fails here exactly as it did in the live session.
+    bytes.set(addr + text.length, 0xEF);
   };
   put(LITERAL, initial);
 
@@ -36,6 +39,11 @@ function fakeWorld(initial) {
         if (b === 0) break;
         out += String.fromCharCode(b);
       }
+      return out;
+    }
+    readByteArray(n) {
+      const out = [];
+      for (let i = 0; i < n; i++) out.push(bytes.get(this.addr + i) || 0);
       return out;
     }
     writeByteArray(arr) {
@@ -78,7 +86,7 @@ function fakeWorld(initial) {
     events,
     protects,
     files,
-    literal: () => new Ptr(LITERAL).readCString(8),
+    literal: () => new Ptr(LITERAL).readByteArray(7).map((b) => String.fromCharCode(b)).join(''),
     installModule() { context.__observer.onAdded(module); },
     poll() { intervalFn(); },
     setFlag(v) { files.set('C:\\temp\\' + 'wmpf-mobile-platform.flag', v); },

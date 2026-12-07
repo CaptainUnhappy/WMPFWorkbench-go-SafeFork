@@ -81,8 +81,16 @@ function resolveTarget(raw) {
     return {error: 'unsupported:' + v};
 }
 
+// readLiteral reads exactly the 7 bytes. A C-string read is wrong here: the
+// literal is packed against following data with no NUL terminator, so
+// readCString(8) returns "windows\xEF" and would defeat the precheck.
 function readLiteral(base) {
-    return attempt(() => base.add(RVA_PLATFORM_LITERAL).readCString(LITERAL_LEN + 1)) || '';
+    return attempt(() => {
+        const raw = base.add(RVA_PLATFORM_LITERAL).readByteArray(LITERAL_LEN);
+        let out = '';
+        for (let i = 0; i < LITERAL_LEN; i++) out += String.fromCharCode(raw[i]);
+        return out;
+    }) || '';
 }
 
 // writeLiteral flips the shared literal between "windows" and the target and
