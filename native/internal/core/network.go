@@ -122,8 +122,13 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 			return map[string]any{"ok": true, "deleted": deleted, "scope": "all",
 				"note": "已清空全部抓包与 WebSocket 帧；搜索结果缓存保留"}, nil
 		}
-		appid := sessionOr(args, n.appid)
-		session := str(args, "session_id")
+		appid := strings.TrimSpace(str(args, "appid"))
+		session := strings.TrimSpace(str(args, "session_id"))
+		if appid == "" && session == "" {
+			n.mu.Lock()
+			appid = n.appid
+			n.mu.Unlock()
+		}
 		if appid == "" && session == "" {
 			return map[string]any{"ok": false,
 				"error": "clear 需要 appid 或 session_id；要清空全部请显式传 all=true"}, nil
@@ -451,12 +456,21 @@ func (n *NetworkTool) search(ctx context.Context, svc *Service, store *netdb.Sto
 	if limit < 1 || limit > 100 {
 		limit = 20
 	}
+	n.mu.Lock()
+	curSession, curAppID := n.session, n.appid
+	n.mu.Unlock()
 	if conn := svc.current(); conn != nil {
-		n.collect(ctx, conn, store, sessionOr(args, n.session))
+		n.collect(ctx, conn, store, sessionOr(args, curSession))
 	}
 	store.Flush(2 * time.Second)
-	appid := sessionOr(args, n.appid)
-	records, err := store.Search(ctx, sessionOr(args, n.session), appid, pattern, scope,
+	explicitSession := strings.TrimSpace(str(args, "session_id"))
+	explicitAppID := strings.TrimSpace(str(args, "appid"))
+	searchSession, searchAppID := explicitSession, explicitAppID
+	if searchSession == "" && searchAppID == "" {
+		searchSession = curSession
+		searchAppID = curAppID
+	}
+	records, err := store.Search(ctx, searchSession, searchAppID, pattern, scope,
 		boolArg(args, "regex"), limit)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil

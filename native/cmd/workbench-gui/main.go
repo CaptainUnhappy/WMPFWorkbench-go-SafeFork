@@ -832,7 +832,14 @@ func (b *Backend) BulkTools(names []string, enabled bool) ([]ToolView, error) {
 		targets[name] = true
 	}
 	disabled := []any{}
-	if list, ok := values["disabled_tools"].([]any); ok {
+	switch list := values["disabled_tools"].(type) {
+	case []string:
+		for _, text := range list {
+			if !targets[text] {
+				disabled = append(disabled, text)
+			}
+		}
+	case []any:
 		for _, item := range list {
 			if text, ok := item.(string); ok && !targets[text] {
 				disabled = append(disabled, text)

@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"wmpfworkbench/internal/config"
 )
+
+var dumpTokensMu sync.Mutex
 
 // Dump account file: wxapkg-dump stores the full native iLink session
 // (credentials + login_buffer) in <remote-home>/account.json with schema=2.
@@ -101,6 +104,9 @@ func copyDirectory(src, dst string) {
 	}
 	_ = os.MkdirAll(dst, 0700)
 	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
 		from, to := filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())
 		if entry.IsDir() {
 			copyDirectory(from, to)
@@ -110,14 +116,10 @@ func copyDirectory(src, dst string) {
 		if err != nil {
 			continue
 		}
-		mode := os.FileMode(0600)
-		if info, err := entry.Info(); err == nil {
-			mode = info.Mode().Perm()
-		}
 		if _, err := os.Stat(to); err == nil {
 			continue
 		}
-		_ = os.WriteFile(to, raw, mode)
+		_ = os.WriteFile(to, raw, 0600)
 	}
 }
 
@@ -142,11 +144,15 @@ func readDumpAccount(cfg *config.Store) (map[string]any, map[string]any, error) 
 	if deviceKey == "" {
 		deviceKey = "default" // wxapkg-dump hardcodes this when minting the buffer
 	}
+	expiresAt := f.Account.Session.ExpireTime
+	if expiresAt <= 0 {
+		expiresAt = time.Now().Unix() + u.ExpiresIn
+	}
 	creds := map[string]any{
 		"openid": u.OpenID, "accesstoken": u.AccessToken, "refreshtoken": u.RefreshToken,
 		"logintype": u.LoginType, "scope": strings.Trim(u.Scope, "\""), "appid": "wxd44977328b36e647",
 		"nickname": f.Account.NickName, "expires_in": u.ExpiresIn,
-		"expires_at": float64(time.Now().Unix() + u.ExpiresIn),
+		"expires_at": float64(expiresAt),
 		"device_key": deviceKey,
 	}
 	pairs := map[string]string{}
@@ -238,7 +244,15 @@ func (c *Client) dumpSession(ctx context.Context) (Session, error) {
 // PersistDumpTokens writes refreshed UAL credentials back to the active
 // sidecar account.json so the next process starts with the rotated tokens.
 func PersistDumpTokens(accessToken, refreshToken string) error {
+	dumpTokensMu.Lock()
+	defer dumpTokensMu.Unlock()
 	path := filepath.Join(RemoteHome(), "account.json")
+	lockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	release, lockErr := config.AcquireLock(lockCtx, path+".lock")
+	cancel()
+	if lockErr == nil {
+		defer release()
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -308,13 +322,13 @@ func PersistDumpTokens(accessToken, refreshToken string) error {
 		os.Remove(tmpName)
 		return err
 	}
-	if err := os.Remove(path); err != nil {
-		os.Remove(tmpName)
-		return err
+	var renameErr error
+	for i := 0; i < 5; i++ {
+		if renameErr = os.Rename(tmpName, path); renameErr == nil {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	return nil
+	os.Remove(tmpName)
+	return renameErr
 }
