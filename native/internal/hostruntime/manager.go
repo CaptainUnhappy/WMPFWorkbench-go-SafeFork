@@ -137,6 +137,19 @@ func New(p app.Paths, cfg *config.Store, a *account.Client) *Manager {
 }
 func terminal(s *session) bool { return s.state == "closed" || s.state == "error" }
 
+// holdsResources reports whether a session may still own a profile lock, bridge
+// listener, or worker process. A session marked "error" by failReady can still
+// be tearing down asynchronously until run() closes s.done.
+func holdsResources(s *session) bool {
+	if s == nil {
+		return false
+	}
+	if !terminal(s) {
+		return true
+	}
+	return s.done != nil && !channelClosed(s.done)
+}
+
 // ValidateSessionSeconds treats zero as an unlimited session. Explicit time
 // limits retain a short-duration guard but have no application-level maximum.
 func ValidateSessionSeconds(seconds int) error {
@@ -338,7 +351,7 @@ const maxConcurrentSessions = 16
 func (m *Manager) allocateSlotLocked(ctx context.Context) (int, string, func(), error) {
 	used := map[int]bool{}
 	for _, r := range m.rows {
-		if !terminal(r) {
+		if holdsResources(r) {
 			used[r.profileSlot] = true
 		}
 	}
@@ -377,7 +390,7 @@ func (m *Manager) allocateBridgeAddressLocked(baseAddr string, isTarget bool) (s
 	}
 	reserved := map[int]bool{}
 	for _, r := range m.rows {
-		if terminal(r) {
+		if !holdsResources(r) {
 			continue
 		}
 		if isTarget && r.targetPort > 0 {
@@ -697,6 +710,12 @@ func (m *Manager) failReady(s *session, reason string, detail ...string) {
 	// The first failure is the incident. Persist it immediately, before a
 	// later event or the run defer can change state or evict the session.
 	m.recordFailure(s, s.readyErr)
+	// Cancel the session context immediately so a failed launch tears down its
+	// bridge listeners, worker/host processes, and profile slot lock instead of
+	// staying alive in the background while s.state is "error".
+	if s.cancel != nil {
+		s.cancel()
+	}
 }
 func (m *Manager) noteStartEvent(s *session, appid string) {
 	if s == nil || appid == "" {
@@ -923,9 +942,9 @@ func (m *Manager) event(s *session, event string, payload map[string]any) {
 		// "1+1 == 2" gate kept debug_connected false for those sessions even
 		// though the channel worked. probe is kept only to refine the appid.
 		s.setupSeen = true
+		s.debug = true
 		m.signalReady(s)
 		m.notifyReadyLocked(s)
-		s.debug = true
 		if m.OnSetup != nil {
 			appid := s.activeAppid
 			if appid == "" {
@@ -1303,7 +1322,24 @@ func (m *Manager) attempt(ctx context.Context, s *session, number int, freshTick
 	defer bridgeCancel()
 	b, blog, err := m.startBridge(bridgeCtx, s)
 	if err != nil {
-		return false, errors.New("无法启动原生调试桥")
+		// Another process may have grabbed the probed port while mint() ran;
+		// re-allocate a fresh pair once before giving up.
+		m.mu.Lock()
+		reallocated := false
+		if tAddr, tPort, tErr := m.allocateBridgeAddressLocked(m.TargetAddress, true); tErr == nil {
+			if cAddr, cPort, cErr := m.allocateBridgeAddressLocked(m.CDPAddress, false); cErr == nil {
+				s.targetAddr, s.targetPort = tAddr, tPort
+				s.cdpAddr, s.cdpPort = cAddr, cPort
+				reallocated = true
+			}
+		}
+		m.mu.Unlock()
+		if reallocated {
+			b, blog, err = m.startBridge(bridgeCtx, s)
+		}
+	}
+	if err != nil {
+		return false, fmt.Errorf("无法启动原生调试桥: %w", err)
 	}
 	defer blog.Close()
 	defer b.Close()
@@ -1439,14 +1475,18 @@ func (m *Manager) CloseSession(ctx context.Context, id string) (any, error) {
 	}
 	if !terminal(s) {
 		s.state = "stopping"
+	}
+	if s.cancel != nil {
 		s.cancel()
 	}
 	done := s.done
 	m.mu.Unlock()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1464,10 +1504,16 @@ func (m *Manager) Close() {
 	m.closing = true
 	rows := []*session{}
 	for _, s := range m.rows {
-		if !terminal(s) {
-			s.state = "stopping"
-			s.cancel()
-			rows = append(rows, s)
+		if holdsResources(s) {
+			if !terminal(s) {
+				s.state = "stopping"
+			}
+			if s.cancel != nil {
+				s.cancel()
+			}
+			if s.done != nil {
+				rows = append(rows, s)
+			}
 		}
 	}
 	m.mu.Unlock()
